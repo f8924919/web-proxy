@@ -14,7 +14,7 @@
 
 ## 確認コマンド
 
-- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`。CI の必須チェック `test` と同じ 6 つ。並列でよいが、`typecheck` は `build` が書く `.next/types` を読むので、この 2 つは順に。
+- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`。CI の必須チェック `test` と同じ 6 つ。`build` は `.next` を作り直すので、ほかと並列にしない（`test` は `.next` を走査して落ち、`typecheck` は `.next/types` を読む）。残りは並列でよい。
 - どれも、外部サイトへの実際の中継、実ブラウザでの描画、Service Worker の登録と横取りを通らない。
 - 実際の経路: `npm run dev` を起動し、`npm run debug:browser -- <URL>`。中継したページをヘッドレスで開き、画面、console、通信、HTML を `scripts/.debug-out/` に残す（Service Worker が出した要求は入らない。dev サーバーのログで見る）。初回と `playwright` の更新後は `npx playwright install chromium` が要る。詳細は docs/setup.md §8。
 
