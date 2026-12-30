@@ -1,3 +1,7 @@
 .next/
 node_modules/
 coverage/
+
+# 常に読み込む指示と評価者の定義。表の桁そろえで大きくなるため整形しない
+CLAUDE.md
+.claude/

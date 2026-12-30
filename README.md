@@ -111,14 +111,14 @@ docker compose down            # 停止
 
 ## 詳細ドキュメント
 
-| ドキュメント                                 | 内容                                         |
-| -------------------------------------------- | -------------------------------------------- |
-| [docs/setup.md](docs/setup.md)               | 環境構築・env・Docker/本番デプロイ・デバッグ |
-| [docs/spec/](docs/spec/)                     | 動作仕様・画面仕様                           |
-| [docs/arch/](docs/arch/)                     | モジュール実装の詳細                         |
-| [docs/git-workflow.md](docs/git-workflow.md) | ブランチ運用・Issue ベース開発・PR ルール    |
-| [docs/testing/](docs/testing/)               | テスト方針・実行コマンド                     |
-| [docs/task/](docs/task/)                     | タスクの進捗管理                             |
+| ドキュメント                       | 内容                                         |
+| ---------------------------------- | -------------------------------------------- |
+| [docs/setup.md](docs/setup.md)     | 環境構築・env・Docker/本番デプロイ・デバッグ |
+| [docs/spec/](docs/spec/)           | 動作仕様・画面仕様                           |
+| [docs/arch/](docs/arch/)           | モジュール実装の詳細                         |
+| [docs/quality.md](docs/quality.md) | 確認コマンド・追加の検証を行う変更           |
+| [docs/testing/](docs/testing/)     | テスト方針・実行コマンド                     |
+| [docs/task/](docs/task/)           | 調査メモと、完了したタスクの経緯             |
 
 ## ライセンス
 

@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # クエリセットは default（精度重視）。誤検知ノイズが許容範囲なら
-      # security-extended への強化を再検討する（docs/ci-guide.md 項目 6）。
+      # security-extended への強化を再検討する。
       - uses: github/codeql-action/init@v4.39.7
         with:
           languages: ${{ matrix.language }}

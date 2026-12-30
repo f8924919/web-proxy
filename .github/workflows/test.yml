@@ -19,8 +19,8 @@ concurrency:
 
 jobs:
   # このジョブ名（test）は branch protection の必須ステータスチェックとして
-  # 参照される契約（docs/ci-guide.md 項目 8）。改名すると protection が孤立参照に
-  # なるため変えない。OS 追加等は既存名を壊さない別ジョブで行う（項目 4）。
+  # 参照される契約。改名すると protection が孤立参照になるため変えない。
+  # OS 追加等は既存名を壊さない別ジョブで行う。
   test:
     name: test
     runs-on: ubuntu-latest
@@ -34,7 +34,7 @@ jobs:
 
       - run: npm ci
 
-      # 以下は CLAUDE.md 記載のローカルコマンドと同一（docs/ci-guide.md 項目 1）
+      # 以下は docs/quality.md 記載のローカルコマンドと同一
       - name: Lint (eslint)
         run: npm run lint
 
@@ -44,19 +44,19 @@ jobs:
       - name: Typecheck (tsc)
         run: npm run typecheck
 
-      # カバレッジは計測・レポート出力のみ。閾値は導入しない（docs/ci-guide.md 項目 3）
+      # カバレッジは計測・レポート出力のみ。閾値は導入しない（docs/testing/policy.md §5）
       - name: Test (jest, coverage)
         run: npm test -- --coverage
 
       # Jest の vm realm 分離により原理的に検証できない事柄だけを扱う別レーン
       # （docs/testing/policy.md §1.2・#250）。必須チェック名を増やさないため
-      # 別ジョブにせず本ジョブの step として回す（docs/ci-guide.md 項目 8）。
+      # 別ジョブにせず本ジョブの step として回す。
       - name: Realm smoke (node --test)
         run: npm run test:realm
 
       # ビルドは他のゲートを素通りする破壊（依存のバージョン整合など）を受け止める
-      # 最後の砦（docs/ci-guide.md 項目 9・#225）。実行コストが最も高いので末尾に置く。
+      # 最後の砦（#225）。実行コストが最も高いので末尾に置く。
       # .next/cache のキャッシュは入れない（古いキャッシュの incremental build で
-      # 本来 fail すべきビルドが通りうるため。項目 9）。
+      # 本来 fail すべきビルドが通りうるため）。
       - name: Build (next build)
         run: npm run build

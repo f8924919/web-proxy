@@ -55,4 +55,4 @@ npm run test:realm
 ## 関連
 
 - 仕様: [docs/spec/](../spec/index.md)
-- ドキュメント運用ガイド: [docs/docs-guide.md](../docs-guide.md)
+- 品質の方針: [docs/quality.md](../quality.md)
