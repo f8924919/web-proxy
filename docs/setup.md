@@ -252,7 +252,7 @@ git diff --name-only origin/main | xargs npx prettier --check
 
 ### 8.1 セットアップ（初回のみ）
 
-`playwright` は devDependency に含まれるため `npm install` で入りますが、chromium 本体は別途ダウンロードが必要です。
+`playwright` は dependencies に含まれるため `npm install` で入りますが、chromium 本体は別途ダウンロードが必要です。
 
 ```bash
 # chromium 本体 + 実行に必要な OS 依存ライブラリを取得（--with-deps は root/sudo 権限が必要）
@@ -358,7 +358,9 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 
 ### 9.2 コンテナデプロイ（自前 Chromium）
 
-Playwright は本番でブラウザ中継を使うため **devDependency → dependency へ昇格**済み。コンテナは Chromium と OS 依存を同梱する Playwright 公式イメージ（タグは `package.json` の `playwright` と一致させる）を用いる。リポジトリの `Dockerfile` を使う。
+Playwright は本番でブラウザ中継を使うため **devDependency → dependency へ昇格**済み。コンテナは Chromium と OS 依存を同梱する Playwright 公式イメージ（タグは `package-lock.json` が解決する `playwright` の版と一致させる）を用いる。リポジトリの `Dockerfile` を使う。
+
+> **`playwright` を更新するときは、`Dockerfile` のタグも同じ PR で上げる（[#372](https://github.com/f8924919/web-proxy/issues/372)）。** Playwright は版ごとに決まったリビジョンの Chromium だけを探すため、ずれるとブラウザティアは起動に失敗し、ログに `[proxy/browser-fallback]` を出して通常の中継に戻る。応答は 200 のままなので、画面では気づけない。Dependabot の PR は npm 側しか上げず、`tests/dockerfile.test.ts` が CI で落ちる。その PR の枝でタグを直し、イメージをビルドして、`PROXY_BROWSER_MODE=on` で `[proxy/browser-fallback]` が出ないことを確かめる。イメージの Node の版も一緒に変わる（v1.65.2-noble は Node 26）。
 
 ```bash
 docker build -t web-proxy .
