@@ -15,7 +15,7 @@
     "test:realm": "node --experimental-strip-types --import ./tests/realm/register.mjs --test tests/realm/ssrf-status.test.mts",
     "test:watch": "jest --watch",
     "debug:browser": "node scripts/debug-browser.mjs",
-    "check:egress": "node scripts/check-browser-egress.mjs"
+    "check:egress": "node scripts/check-browser-egress.mjs && node scripts/check-browser-credentials.mjs"
   },
   "dependencies": {
     "next": "^16.5.3",

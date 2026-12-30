@@ -47,7 +47,7 @@ npm run dev      # http://localhost:3000
 | `npm test`              | Jest テスト（`test:watch` で監視）                 |
 | `npm run test:realm`    | 単一 realm の smoke（`node --test`・Node 22 以上） |
 | `npm run debug:browser` | ヘッドレスブラウザでの描画デバッグ（方式B）        |
-| `npm run check:egress`  | 出口フィルタの検査（Linux・手元用）                |
+| `npm run check:egress`  | ブラウザティアの検査（Linux・手元用）              |
 
 ## 環境変数
 
