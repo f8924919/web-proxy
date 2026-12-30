@@ -15,6 +15,11 @@ import {
   measureDomByteLength,
   domSizeExceedsLimit,
 } from "@/lib/proxy/browserFetch";
+import {
+  forwardableHeaders,
+  parseAuthority,
+  parseUpstreamProxy,
+} from "@/lib/proxy/egressFilter";
 
 describe("parseBrowserHosts", () => {
   test.each([
@@ -239,6 +244,60 @@ describe("browserProxyFromEnv", () => {
         PROXY_BROWSER_PROXY_PASSWORD: "",
       })
     ).toEqual({ server: "http://h:8080" });
+  });
+});
+
+describe("parseUpstreamProxy", () => {
+  test.each([
+    ["http://h:3128", { protocol: "http:", host: "h", port: 3128 }],
+    ["h:3128", { protocol: "http:", host: "h", port: 3128 }],
+    ["http://h", { protocol: "http:", host: "h", port: 80 }],
+    ["https://h", { protocol: "https:", host: "h", port: 443 }],
+    ["socks5://h", { protocol: "socks5:", host: "h", port: 1080 }],
+    ["socks://h:9", { protocol: "socks5:", host: "h", port: 9 }],
+    ["http://[::1]:8080", { protocol: "http:", host: "::1", port: 8080 }],
+  ])("%s", (server, expected) => {
+    expect(parseUpstreamProxy({ server })).toEqual(expected);
+  });
+
+  test("username / password を Basic 認証の値にする", () => {
+    const { authorization } = parseUpstreamProxy({
+      server: "http://h",
+      username: "u",
+      password: "p",
+    });
+    expect(authorization).toBe("Basic dTpw");
+  });
+
+  test.each([
+    [{ server: "socks4://h:1080" }],
+    [{ server: "socks5h://h:1080" }],
+    [{ server: "socks5://h:1080", username: "u" }],
+    [{ server: "http://" }],
+  ])("扱えない指定 %p は、上流なしで進まず例外にする", (config) => {
+    expect(() => parseUpstreamProxy(config)).toThrow();
+  });
+});
+
+describe("parseAuthority / forwardableHeaders", () => {
+  test.each([
+    ["h.test:443", { host: "h.test", port: 443 }],
+    ["[::1]:443", { host: "::1", port: 443 }],
+    ["h.test", null],
+    ["h.test:0", null],
+    ["h.test:65536", null],
+    ["::1:443", null],
+    ["u@h.test:443", null],
+    [undefined, null],
+  ])("parseAuthority(%p)", (authority, expected) => {
+    expect(parseAuthority(authority)).toEqual(expected);
+  });
+
+  test("Connection が挙げるヘッダーも落とし、残りの並びと重複を保つ", () => {
+    expect(
+      // prettier-ignore
+      forwardableHeaders(["B", "1", "Connection", "close, X-A", "x-a", "2", "Set-Cookie", "a", "Set-Cookie", "b"])
+    ).toEqual(["B", "1", "Set-Cookie", "a", "Set-Cookie", "b"]);
   });
 });
 
