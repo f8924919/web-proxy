@@ -40,7 +40,14 @@ npm run dev
 
 起動後、ブラウザで [http://localhost:3000](http://localhost:3000) を開くとトップページが表示されます。
 
-> **`next dev` は CLAUDE.md を書き換えない設定にしています。** Next.js 16.3 系の `next dev` は、既定で CLAUDE.md（無ければ AGENTS.md）の末尾に英語の「agent rules」ブロックを書き込み、起動のたびに書き戻します。CLAUDE.md は日本語の運用ルールの正本なので、`next.config.mjs` で `agentRules: false` にして止めています（`tests/next.config.test.ts` が設定を固定）。ブロックの要点は「この版の Next.js は API・規約が学習データと違うことがあるので、コードを書く前に `node_modules/next/dist/docs/` の該当ガイドを読む」です。Next.js の API を使うコードを書くときは、この点を意識してください。
+> **`next dev` が `AGENTS.md` を作らない設定にしています（[#375](https://github.com/f8924919/web-proxy/issues/375)）。** Next.js 16.5.3 の `next dev` は、既定でリポジトリ直下の `AGENTS.md` に、AI エージェント向けの英語のブロックを 2 つ書き込みます（ファイルが無ければ作り、消しても次の起動で書き戻します。`CLAUDE.md` には書きません）。`.gitignore` の対象外でコミットに混ざるため、`next.config.mjs` で両方を止めています（`tests/next.config.test.ts` が設定を固定）。
+>
+> | 設定                               | 止めるブロック                                                                                                                                                                                                                |
+> | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | `agentRules: false`                | agent rules。要点は「この版の Next.js は API・規約が学習データと違うことがあるので、コードを書く前に `node_modules/next/dist/docs/` の該当ガイドを読む」。Next.js の API を使うコードを書くときは、この点を意識してください。 |
+> | `experimental.agentUpgrade: false` | 更新の案内に従うよう求める文。この設定は、導入済みの next に脆弱性があるときに `next dev` / `next build` が出す案内も止めます。next の脆弱性は `npm audit` と Dependabot で確認してください。                                 |
+>
+> 設定を入れると、起動ログの Experiments に `⨯ agentUpgrade` と出ます。無効にしたことの表示で、エラーではありません。
 
 ---
 

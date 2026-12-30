@@ -24,11 +24,15 @@ describe("next.config headers()（#131）", () => {
   });
 });
 
-describe("next.config agentRules", () => {
-  // next dev は既定で CLAUDE.md の末尾に英語の agent rules ブロックを書き込む。
-  // CLAUDE.md は日本語の運用ルールの正本なので、書き込みを止める。
+describe("next.config next dev による AGENTS.md の自動生成（#375）", () => {
+  // next dev は既定で AGENTS.md に 2 つのブロックを書き込む。止める設定はブロックごとに
+  // 別で、置き場所も違う（agentRules は直下、agentUpgrade は experimental の下）。
   // 背景: docs/setup.md §3 開発サーバーの起動
-  test("agentRules を false にして CLAUDE.md への自動書き込みを止める", () => {
-    expect((nextConfig as { agentRules?: boolean }).agentRules).toBe(false);
+  test("agentRules を false にして agent rules ブロックを止める", () => {
+    expect(nextConfig.agentRules).toBe(false);
+  });
+
+  test("experimental.agentUpgrade を false にして更新の案内ブロックを止める", () => {
+    expect(nextConfig.experimental?.agentUpgrade).toBe(false);
   });
 });
