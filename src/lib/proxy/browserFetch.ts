@@ -7,7 +7,6 @@
 import type { Browser, BrowserContext } from "playwright";
 import {
   assertSsrfAllowed,
-  firstBlockedAddress,
   DEFAULT_USER_AGENT,
   BodyTooLargeError,
   maxBufferBytesFromEnv,
@@ -258,7 +257,7 @@ export function domSizeExceedsLimit(
   return byteLength > maxBytes;
 }
 
-// ===== ランタイム配線（I/O・テスト対象外） =====
+// ===== ランタイム配線（I/O・installSsrfGuard の判定以外はテスト対象外） =====
 
 // プロセス内で 1 つのブラウザを再利用する（起動コスト削減）。
 let sharedBrowser: Browser | null = null;
@@ -322,33 +321,16 @@ function releaseSlot(): void {
 async function installSsrfGuard(context: BrowserContext): Promise<void> {
   await context.route("**/*", async (route) => {
     const reqUrl = route.request().url();
-    let hostname: string;
     try {
-      const parsed = new URL(reqUrl);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        await route.continue();
-        return;
-      }
-      hostname = parsed.hostname;
-    } catch {
-      await route.abort();
-      return;
-    }
-    try {
-      const dns = await import("dns/promises");
-      // 解決しうる全アドレス（A / AAAA）を検査する（IPv4 / IPv6 両対応・#130）。
-      // ただし Chromium は接続時に自前で再解決するため IP ピン留めはできず、
-      // リバインディングの残存窓がある（#129。docs/spec/features/proxy.md §SSRF（不弱化））。
-      const addresses = await dns.lookup(hostname, {
-        all: true,
-        verbatim: true,
-      });
-      if (firstBlockedAddress(addresses)) {
-        await route.abort();
-        return;
+      const { protocol } = new URL(reqUrl);
+      if (protocol === "http:" || protocol === "https:") {
+        // 中継ティアと同じ検査を使う（#374）。Chromium は接続時に自前で再解決するため
+        // IP ピン留めはできず、リバインディングの残存窓がある
+        // （#129。docs/spec/features/proxy.md §SSRF（不弱化））。
+        await assertSsrfAllowed(reqUrl);
       }
     } catch {
-      // 解決失敗は中断（到達不能・不正ホスト）。
+      // ブロック対象・解決失敗・不正な URL は中断する。
       await route.abort();
       return;
     }
