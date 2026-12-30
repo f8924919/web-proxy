@@ -203,13 +203,13 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 | `nextRedirectMethod(status, method, replayableBody)` | 追従時のメソッド／ボディ送出可否を決定                              |
 
 - **認証情報の保護**: 追従先が**元リクエストと別オリジン**なら `stripCredentialHeaders` で `Authorization` / `Cookie` を落としてから次へ。
-- **SSRF 再チェック**: 毎ホップ `assertSsrfAllowed(url)`（後述 SSRF チェックを関数化したもの）を適用。追従先が内部 IP 等でも `SsrfBlockedError`（403）。
+- **SSRF 再チェック**: 毎ホップ `assertSsrfAllowed(url)`（後述 SSRF チェックを関数化したもの）を適用。追従先が内部 IP 等でも `SsrfBlockedError`、許可外のスキーム・ポートでも `TargetNotAllowedError`（どちらも 403）。
 - **メソッド / ボディ**: `301/302/303` は `GET`・ボディなしへ降格。`307/308` はメソッド保持だが、`ReadableStream` ボディ（再送不可）は安全側で `GET`・ボディなしに降格。
 - **タイムアウト**: 全ホップで 1 つの `AbortSignal.timeout(10_000)` を共有（合計 10 秒）。
 
 ### SSRF チェック（`assertSsrfAllowed(url)` / `resolveSsrfAllowed(hostname)` / `isSsrfBlocked(ip)`）
 
-初回・追従先の双方から呼ぶ非同期ヘルパーに集約する。`assertSsrfAllowed` は URL からホスト名を取り出して `resolveSsrfAllowed` を呼ぶだけで、後者は検査済みのアドレスを返す（[出口フィルタ](#srclibproxyegressfilterts)がそのまま接続先に使う）。
+初回・追従先の双方から呼ぶ非同期ヘルパーに集約する。`assertSsrfAllowed` は URL のスキームとポートを [`isAllowedTarget`](#srclibproxytargetpolicyts中継対象スキームポート制限133) で確かめてから、ホスト名を `resolveSsrfAllowed` に渡す。後者は検査済みのアドレスを返す（[出口フィルタ](#srclibproxyegressfilterts)がそのまま接続先に使う）。
 
 1. `URL` でパース（失敗なら例外）
 2. `URL.hostname` が IPv6 に付ける角括弧を外し、`dns.promises.lookup(hostname, { all: true, verbatim: true })` で**全アドレス（A / AAAA）**を解決する。角括弧付きのままでは `ENOTFOUND` になり、公開の宛先は中継できず、ブロック対象も 403 でなく 502 になる（[#374](https://github.com/f8924919/web-proxy/issues/374)）
@@ -254,12 +254,13 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 ### エラー型
 
-| エラークラス            | 意味                                                                       |
-| ----------------------- | -------------------------------------------------------------------------- |
-| `SsrfBlockedError`      | SSRF ブロック（403 を返す）。事前検査・`connect.lookup` 由来のいずれも 403 |
-| `FetchTimeoutError`     | タイムアウト / 到達不能（502 を返す）。原因例外を `cause` に保持（#236）   |
-| `TooManyRedirectsError` | リダイレクト追従が上限超過（502 を返す）                                   |
-| `BodyTooLargeError`     | 中継本文が上限超過（413 を返す。#134）                                     |
+| エラークラス            | 意味                                                                                                                                                                                                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SsrfBlockedError`      | SSRF ブロック（403 を返す）。事前検査・`connect.lookup` 由来のいずれも 403                                                                                                                                                                                                                        |
+| `TargetNotAllowedError` | 転送先やブラウザの要求の宛先が、許可外のスキーム・ポート（#133）。`SsrfBlockedError` の派生で、呼び出し側の扱い（403、フォールバックしない）を共有する。名前を分けるのは、テストと検査スクリプトで、アドレスの遮断と取り違えないため。`SsrfBlockedError` と同じく、403 を返すときにログは出さない |
+| `FetchTimeoutError`     | タイムアウト / 到達不能（502 を返す）。原因例外を `cause` に保持（#236）                                                                                                                                                                                                                          |
+| `TooManyRedirectsError` | リダイレクト追従が上限超過（502 を返す）                                                                                                                                                                                                                                                          |
+| `BodyTooLargeError`     | 中継本文が上限超過（413 を返す。#134）                                                                                                                                                                                                                                                            |
 
 #### ステータス写像のテスト（#250）
 
@@ -441,8 +442,8 @@ egress IP が支配的なため、最小実装に留める（突破は保証し�
 
 **プロキシにする理由**: Playwright の傍受は要求の種類ごとに抜けがあり（前節）、種類を並べて塞ぐ方式では、並べ忘れと Chromium の新機能が穴になる。接続の段階に置けば、通信の種類によらず 1 か所で検査できる。検査と接続を同じ処理が行うので、アドレスの固定もできる。
 
-- **検査と接続**: どの経路も `resolveSsrfAllowed` を先に呼ぶ。上流なしでは、返ったアドレスだけを `net.connect` の `lookup` で渡し、再解決しない。`http://` は絶対形式の要求を受けて中継し、`https://` と WebSocket は CONNECT のトンネルで、中身には触れない（TLS と HTTP/2 は Chromium と中継先の間で保たれる）。
-- **上流プロキシ**: `http` / `https` の上流へは、平文を絶対形式で、それ以外を CONNECT で渡す。`socks5` へは、すべてトンネルで渡す（認証なし。Chromium も SOCKS5 の認証に対応していない）。上流の認証情報はフィルタが付け、Chromium には渡さない。**検査を省くのは、設定された上流への接続だけ**にする。上流の IP を許可リストに足すと、ページから上流のホストへ届くようになる。
+- **検査と接続**: どの経路も `resolveDestination` を先に呼び、宛先のポート（`allowedPortsFromEnv`）とアドレス（`resolveSsrfAllowed`）を検査する。上流なしでは、返ったアドレスだけを `net.connect` の `lookup` で渡し、再解決しない。`http://` は絶対形式の要求を受けて中継し、`https://` と WebSocket は CONNECT のトンネルで、中身には触れない（TLS と HTTP/2 は Chromium と中継先の間で保たれる）。
+- **上流プロキシ**: `http` / `https` の上流へは、平文を絶対形式で、それ以外を CONNECT で渡す。`socks5` へは、すべてトンネルで渡す（認証なし。Chromium も SOCKS5 の認証に対応していない）。上流の認証情報はフィルタが付け、Chromium には渡さない。**検査を省くのは、設定された上流への接続だけ**にする。上流の IP やポートを許可リストに足すと、ページから上流のホストへ届くようになる。
 - **`undici` の `ProxyAgent` / `Socks5ProxyAgent` は使わない**: 前者は平文にも CONNECT を使い、`:80` への CONNECT を断る上流で失敗する。後者は、応答と続くデータが同じ塊で届くとデータを失う（7.30.5 で確認）。
 - **遮断の伝え方**: 平文の要求は、エラー応答を返さずに切断する。応答の本文が、ページの内容として扱われないようにするため。CONNECT には 403 / 502 を返す。
 - **認証**: 起動ごとの乱数を `chromium.launch` の `proxy` に渡し、合わない要求には 407 を返す。同じホストの別プロセスに、出口や上流の認証情報を使わせないため。
@@ -1002,7 +1003,7 @@ export const assetRateLimiter = new RateLimiter(600); // /api/proxy 用
 
 ## `src/lib/proxy/targetPolicy.ts`（中継対象スキーム・ポート制限・#133）
 
-**役割**: オープンプロキシ乱用対策として、中継先 URL のスキーム・ポートを許可リスト方式で検証する純粋関数群。中継本体（`relayAsset` / `browseGuards`）が上流取得の前に呼ぶ。仕様は [機能仕様 §中継対象スキーム・ポートの制限](../spec/features/proxy.md#中継対象スキームポートの制限133)。
+**役割**: オープンプロキシ乱用対策として、中継先 URL のスキーム・ポートを許可リスト方式で検証する純粋関数群。入口（`relayAsset` / `browseGuards`）が上流取得の前に呼ぶ。転送先とブラウザの要求は、`fetch.ts` の `assertSsrfAllowed` と `egressFilter.ts` が、接続の前に同じ許可リストで検査する。仕様は [機能仕様 §中継対象スキーム・ポートの制限](../spec/features/proxy.md#中継対象スキームポートの制限133)。
 
 - **`isAllowedTarget(parsed: URL, allowedPorts: Set<number>): boolean`**: スキームが `http:` / `https:` で、かつポート（明示なしはスキーム既定 80 / 443 を補完）が `allowedPorts` に含まれれば `true`。許可外は中継せず呼び出し側が `403` を返す。
 - **`allowedPortsFromEnv(env = process.env): Set<number>`**: 既定の `{80, 443}` に、`PROXY_ALLOWED_PORTS`（カンマ区切り）の `1`〜`65535` の整数を追加した集合を返す。不正値は無視。既定の 80 / 443 は常に含まれ env で外せない。

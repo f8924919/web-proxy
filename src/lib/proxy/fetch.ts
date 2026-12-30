@@ -2,11 +2,22 @@ import dns from "dns/promises";
 import { lookup as dnsLookup } from "node:dns";
 import net from "node:net";
 import { Agent } from "undici";
+import { allowedPortsFromEnv, isAllowedTarget } from "./targetPolicy";
 
 export class SsrfBlockedError extends Error {
   constructor(ip: string) {
     super(`Blocked SSRF target: ${ip}`);
     this.name = "SsrfBlockedError";
+  }
+}
+
+// 転送先や、ページ内の要求の宛先が、許可していないスキームかポートだった（#133）。
+// SSRF の遮断と同じく、403 を返し、別のティアで取り直さない。
+export class TargetNotAllowedError extends SsrfBlockedError {
+  constructor(target: string) {
+    super(target);
+    this.message = `Scheme or port not allowed: ${target}`;
+    this.name = "TargetNotAllowedError";
   }
 }
 
@@ -432,13 +443,18 @@ export async function resolveSsrfAllowed(
   return addresses;
 }
 
-// URL を DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を throw する。
+// URL のスキームとポートを確かめてから DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を
+// throw する。スキームとポートは入口でも検査するが、転送先とブラウザの要求はここでしか見ない。
 // 初回・リダイレクト追従先の双方から呼ぶ（#26）。browserFetch の要求の傍受と、遷移先の
 // 再検査からも再利用するため公開する（#69）。
 // IP を直接書いた URL では、接続時に connect.lookup フックが呼ばれない（Node の net が
 // 名前解決を省く）。中継ティアでその宛先を守るのは、この検査だけになる（#374）。
 export async function assertSsrfAllowed(url: string): Promise<void> {
-  await resolveSsrfAllowed(new URL(url).hostname);
+  const target = new URL(url);
+  if (!isAllowedTarget(target, allowedPortsFromEnv())) {
+    throw new TargetNotAllowedError(`${target.protocol}//${target.host}`);
+  }
+  await resolveSsrfAllowed(target.hostname);
 }
 
 // connect.lookup の判定中心部（純粋関数・#129）。接続時に解決されたアドレス配列と、
@@ -539,7 +555,7 @@ export async function proxyFetch(
   let duplex = init.duplex;
 
   for (let hop = 0; ; hop++) {
-    // 初回・追従先とも fetch 前に SSRF を検査する。
+    // 初回・追従先とも、fetch 前にスキーム・ポートと SSRF を検査する。
     await assertSsrfAllowed(currentUrl);
 
     let res: Response;

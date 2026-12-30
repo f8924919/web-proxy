@@ -1,5 +1,6 @@
 /** @jest-environment node */
-// 仕様: docs/spec/features/proxy.md §SSRF 対策（IP アドレスを直接書いた URL・#374）
+// 仕様: docs/spec/features/proxy.md §SSRF 対策（IP アドレスを直接書いた URL・#374）、
+//       §中継対象スキーム・ポートの制限（#133）
 // テスト方針: docs/testing/policy.md §1.3
 //
 // 宛先の URL が検査を通って接続の段階へ進むか、遮断されるかを、入口ごとに確かめる。
@@ -104,7 +105,11 @@ jest.mock("playwright", () => ({
 }));
 
 import http from "node:http";
-import { proxyFetch, SsrfBlockedError } from "@/lib/proxy/fetch";
+import {
+  proxyFetch,
+  SsrfBlockedError,
+  TargetNotAllowedError,
+} from "@/lib/proxy/fetch";
 import { browserFetch } from "@/lib/proxy/browserFetch";
 
 beforeEach(() => {
@@ -141,6 +146,17 @@ const ALLOWED = [
 ];
 
 const ORIGIN = "http://93.184.216.34/start";
+
+// アドレスは公開で、ポートだけが許可されていない宛先。
+const PORT_BLOCKED = [
+  "http://public.test:8080/",
+  "https://public.test:8443/",
+  "http://93.184.216.34:8080/",
+  "http://[2606:4700:4700::1111]:8080/",
+];
+afterEach(() => {
+  delete process.env.PROXY_ALLOWED_PORTS;
+});
 
 describe("proxyFetch の宛先の検査（#374）", () => {
   const fetchMock = jest.fn();
@@ -182,6 +198,38 @@ describe("proxyFetch の宛先の検査（#374）", () => {
     const { finalUrl } = await proxyFetch(ORIGIN);
     expect(finalUrl).toBe(url);
     expect(fetchMock.mock.calls.map(([u]) => u)).toEqual([ORIGIN, url]);
+  });
+
+  test.each([...PORT_BLOCKED, "ftp://public.test/", "data:text/plain,x"])(
+    "転送先の %s は、許可されていないので接続せずに断る",
+    async (url) => {
+      fetchMock.mockResolvedValueOnce(redirectTo(url));
+      await expect(proxyFetch(ORIGIN)).rejects.toBeInstanceOf(
+        TargetNotAllowedError
+      );
+      expect(fetchMock.mock.calls.map(([u]) => u)).toEqual([ORIGIN]);
+    }
+  );
+
+  test("2 回目以降の転送先も、ポートを検査する", async () => {
+    fetchMock
+      .mockResolvedValueOnce(redirectTo("http://public.test/"))
+      .mockResolvedValueOnce(redirectTo(PORT_BLOCKED[0]));
+    await expect(proxyFetch(ORIGIN)).rejects.toBeInstanceOf(SsrfBlockedError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("PROXY_ALLOWED_PORTS で許可したポートへは転送を追い、内部のアドレスは断る", async () => {
+    process.env.PROXY_ALLOWED_PORTS = "8080";
+    fetchMock
+      .mockResolvedValueOnce(redirectTo(PORT_BLOCKED[0]))
+      .mockResolvedValueOnce(new Response("ok"))
+      .mockResolvedValueOnce(redirectTo("http://10.0.0.1:8080/"));
+    expect((await proxyFetch(ORIGIN)).finalUrl).toBe(PORT_BLOCKED[0]);
+    await expect(proxyFetch(ORIGIN)).rejects.toThrow(
+      /SSRF target: 10\.0\.0\.1/
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -275,6 +323,15 @@ describe.each(["launch", "cdp"])("本文を返す前の遷移先の検査（%s�
     await blocked();
   });
 
+  test("goto の転送先が許可されていないポートなら断り、許可すれば返す", async () => {
+    pageScript.onGoto = (visit) => visit(PORT_BLOCKED[0]);
+    await expect(browserFetch(ORIGIN)).rejects.toBeInstanceOf(
+      TargetNotAllowedError
+    );
+    process.env.PROXY_ALLOWED_PORTS = "8080";
+    expect((await browserFetch(ORIGIN)).response.status).toBe(200);
+  });
+
   test("本文を取っている間に始まった遷移も拾う", async () => {
     pageScript.onContent = (visit) => visit("http://internal.test/");
     await blocked();
@@ -335,7 +392,7 @@ describe("ブラウザティアのサブリクエストの検査（#374）", () 
     routeHandler = null;
   });
 
-  test.each([...BLOCKED, "http://unresolvable.test/"])(
+  test.each([...BLOCKED, ...PORT_BLOCKED, "http://unresolvable.test/"])(
     "%s は中断する",
     async (url) => {
       expect(await judge(url)).toEqual(["abort"]);
@@ -344,6 +401,22 @@ describe("ブラウザティアのサブリクエストの検査（#374）", () 
 
   test.each([...ALLOWED, "data:text/plain,x"])("%s は通す", async (url) => {
     expect(await judge(url)).toEqual(["continue"]);
+  });
+
+  test("CDP 接続でも中断する", async () => {
+    process.env.PROXY_BROWSER_CDP_URL = "ws://cdp.test/";
+    try {
+      expect(await judge(PORT_BLOCKED[0])).toEqual(["abort"]);
+      expect(await judge(BLOCKED[0])).toEqual(["abort"]);
+      expect(mockLaunch).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.PROXY_BROWSER_CDP_URL;
+    }
+  });
+
+  test("PROXY_ALLOWED_PORTS で許可したポートは通す", async () => {
+    process.env.PROXY_ALLOWED_PORTS = "8080";
+    expect(await judge(PORT_BLOCKED[0])).toEqual(["continue"]);
   });
 
   test("最初の URL が遮断対象なら、ブラウザを使わず SsrfBlockedError を投げる", async () => {

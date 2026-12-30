@@ -120,7 +120,10 @@ beforeEach(() => {
   lookups.length = dialed.length = originRequests.length = 0;
   lookupGate = null;
 });
-afterEach(() => filter?.close());
+afterEach(() => {
+  delete process.env.PROXY_ALLOWED_PORTS;
+  return filter?.close();
+});
 
 // ===== クライアント（Chromium の役） =====
 
@@ -175,6 +178,16 @@ const BLOCKED_HOSTS = [
   "unresolvable.test",
 ];
 
+// アドレスは公開で、ポートだけが許可されていない宛先を、平文と CONNECT の両方で断る。
+async function expectPortsRefused() {
+  expect(await get("http://public.test:8080/")).toBe("");
+  expect(await get("http://public.test:22/")).toBe("");
+  for (const authority of ["public.test:8443", "[2606:4700:4700::1111]:25"]) {
+    expect(await connect(authority)).toMatch(/^HTTP\/1\.1 403 /);
+  }
+  expect(lookups).toEqual([]);
+}
+
 describe("上流プロキシなし", () => {
   beforeEach(() => start());
 
@@ -194,10 +207,23 @@ describe("上流プロキシなし", () => {
     }
   );
 
+  test("許可されていないポートへは接続しない", async () => {
+    await expectPortsRefused();
+    expect(dialed).toEqual([]);
+  });
+
+  test("許可したポートでも、内部のアドレスへは接続しない", async () => {
+    process.env.PROXY_ALLOWED_PORTS = "8080";
+    expect(await get("http://10.0.0.1:8080/")).toBe("");
+    expect(await connect("internal.test:8080")).toMatch(/^HTTP\/1\.1 403 /);
+    expect(dialed).toEqual([]);
+  });
+
   test("検査したアドレスへ接続し、名前を解決し直さない", async () => {
+    process.env.PROXY_ALLOWED_PORTS = "8080,8443";
     expect(await get("http://public.test:8080/a?b=1")).toContain("ORIGIN GET");
-    expect(await connect("v6.test:443")).toContain("ORIGIN GET");
-    expect(dialed).toEqual(["93.184.216.34:8080", "2606:4700:4700::1111:443"]);
+    expect(await connect("v6.test:8443")).toContain("ORIGIN GET");
+    expect(dialed).toEqual(["93.184.216.34:8080", "2606:4700:4700::1111:8443"]);
     expect(lookups).toEqual(["public.test", "v6.test"]);
     expect(originRequests.map((r) => r.url)).toEqual(["/a?b=1", "/in-tunnel"]);
   });
@@ -339,7 +365,19 @@ describe("http の上流プロキシ", () => {
     expect(seen).toEqual([]);
   });
 
+  test("許可されていないポート宛ては、上流へ渡す前に断る", async () => {
+    await expectPortsRefused();
+    expect(seen).toEqual([]);
+  });
+
+  test("PROXY_ALLOWED_PORTS で許可したポート宛ては、上流へ渡す", async () => {
+    process.env.PROXY_ALLOWED_PORTS = "8080";
+    expect(await get("http://public.test:8080/")).toContain("via upstream");
+    expect(await connect("public.test:8080")).toContain("tunnelled");
+  });
+
   test("ページから上流自身へは届かない", async () => {
+    process.env.PROXY_ALLOWED_PORTS = String(port);
     expect(await get(`http://127.0.0.1:${port}/`)).toBe("");
     expect(seen).toEqual([]);
   });
@@ -431,6 +469,19 @@ describe("https の上流プロキシ", () => {
       expect(seen).toEqual([]);
     }
   );
+
+  test.each(BLOCKED_HOSTS)("%s 宛ては、上流へ渡す前に断る", async (host) => {
+    await start({ server: `https://localhost:${port}` });
+    expect(await get(`http://${host}/`)).toBe("");
+    expect(await connect(`${host}:443`)).toMatch(/^HTTP\/1\.1 (403|502) /);
+    expect(seen).toEqual([]);
+  });
+
+  test("許可されていないポート宛ては、上流へ渡す前に断る", async () => {
+    await start({ server: `https://localhost:${port}` });
+    await expectPortsRefused();
+    expect(seen).toEqual([]);
+  });
 });
 
 describe("socks5 の上流プロキシ", () => {
@@ -514,6 +565,11 @@ describe("socks5 の上流プロキシ", () => {
   test.each(BLOCKED_HOSTS)("%s 宛ては、上流へ渡す前に断る", async (host) => {
     expect(await get(`http://${host}/`)).toBe("");
     expect(await connect(`${host}:443`)).toMatch(/^HTTP\/1\.1 (403|502) /);
+    expect(targets).toEqual([]);
+  });
+
+  test("許可されていないポート宛ては、上流へ渡す前に断る", async () => {
+    await expectPortsRefused();
     expect(targets).toEqual([]);
   });
 });

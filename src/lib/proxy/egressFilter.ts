@@ -9,7 +9,12 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import type { Duplex } from "node:stream";
-import { resolveSsrfAllowed, SsrfBlockedError } from "./fetch";
+import {
+  resolveSsrfAllowed,
+  SsrfBlockedError,
+  TargetNotAllowedError,
+} from "./fetch";
+import { allowedPortsFromEnv } from "./targetPolicy";
 import type { BrowserProxyConfig } from "./browserFetch";
 
 // 接続の確立（上流プロキシとのやり取りを含む）を待つ上限。
@@ -117,13 +122,21 @@ function waitForConnect(socket: net.Socket): Promise<net.Socket> {
   });
 }
 
+// 宛先のポートとアドレスを検査し、検査に通ったアドレスを返す。上流プロキシ自身には使わない。
+async function resolveDestination(host: string, port: number) {
+  if (!allowedPortsFromEnv().has(port)) {
+    throw new TargetNotAllowedError(`${host}:${port}`);
+  }
+  return resolveSsrfAllowed(host);
+}
+
 // 宛先を検査し、検査で得たアドレスにだけ接続する（再解決しない）。
 async function connectDirect(
   host: string,
   port: number,
   signal: AbortSignal
 ): Promise<net.Socket> {
-  const addresses = await resolveSsrfAllowed(host);
+  const addresses = await resolveDestination(host, port);
   signal.throwIfAborted();
   return waitForConnect(
     net.connect({
@@ -311,7 +324,7 @@ export async function startEgressFilter(
       maxHeaderSize: MAX_HEADER_BYTES,
     };
     if (upstream && upstream.protocol !== "socks5:") {
-      await resolveSsrfAllowed(host);
+      await resolveDestination(host, port);
       signal.throwIfAborted();
       if (upstream.authorization) {
         headers.push("Proxy-Authorization", upstream.authorization);
@@ -340,7 +353,7 @@ export async function startEgressFilter(
     signal: AbortSignal
   ): Promise<net.Socket> {
     if (!upstream) return connectDirect(host, port, signal);
-    await resolveSsrfAllowed(host);
+    await resolveDestination(host, port);
     signal.throwIfAborted();
     if (upstream.protocol === "socks5:") {
       return connectViaSocks5(upstream, host, port, signal);

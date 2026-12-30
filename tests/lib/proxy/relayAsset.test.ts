@@ -18,7 +18,11 @@
 // そのものが壊れるため。
 
 import { NextRequest } from "next/server";
-import { SsrfBlockedError, FetchTimeoutError } from "@/lib/proxy/fetch";
+import {
+  SsrfBlockedError,
+  TargetNotAllowedError,
+  FetchTimeoutError,
+} from "@/lib/proxy/fetch";
 
 jest.mock("@/lib/proxy/fetch", () => ({
   ...jest.requireActual("@/lib/proxy/fetch"),
@@ -73,8 +77,11 @@ beforeEach(() => {
 });
 
 describe("relayAsset のステータス写像（① 上流取得の catch）", () => {
-  test("SsrfBlockedError → 403", async () => {
-    mockProxyFetch.mockRejectedValueOnce(new SsrfBlockedError("127.0.0.1"));
+  test.each([
+    new SsrfBlockedError("127.0.0.1"),
+    new TargetNotAllowedError("http://x.example:8080"),
+  ])("$name → 403", async (error) => {
+    mockProxyFetch.mockRejectedValueOnce(error);
     const res = await relayAsset(makeRequest(), TARGET);
     expect(mockProxyFetch).toHaveBeenCalled();
     expect(res.status).toBe(403);
