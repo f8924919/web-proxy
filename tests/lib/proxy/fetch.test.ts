@@ -49,6 +49,36 @@ describe("isSsrfBlocked", () => {
     ["::ffff:127.0.0.1", "IPv4-mapped loopback (dotted)"],
     ["::ffff:169.254.169.254", "IPv4-mapped cloud metadata (dotted)"],
     ["::ffff:7f00:1", "IPv4-mapped loopback (hex)"],
+    // --- 表記ゆれ（#374）---
+    ["0:0:0:0:0:0:0:1", "IPv6 loopback (expanded)"],
+    ["FE80::1%eth0", "IPv6 link-local with zone, upper case"],
+    ["0:0:0:0:0:ffff:7f00:1", "IPv4-mapped loopback (expanded)"],
+    // --- 対象の IPv4 を埋め込む形（#374）。名前解決はドット、URL は 16 進で届く ---
+    ["::127.0.0.1", "IPv4-compatible (dotted)"],
+    ["::7f00:1", "IPv4-compatible (hex)"],
+    ["::ffff:0:127.0.0.1", "IPv4-translated / SIIT (dotted)"],
+    ["::ffff:0:7f00:1", "IPv4-translated / SIIT (hex)"],
+    ["64:ff9b::10.0.0.1", "NAT64 (dotted)"],
+    ["64:ff9b::a9fe:a9fe", "NAT64 metadata (hex)"],
+    ["2002:7f00:1::", "6to4 loopback"],
+    ["2002:c0a8:101::1", "6to4 private"],
+    ["2001:0:a00:1::f7f7:f7f7", "Teredo: server only (10.0.0.1)"],
+    ["2001:0:808:808::80ff:fffe", "Teredo: client only (127.0.0.1)"],
+    // --- 公開ユニキャスト 2000::/3 の外（#374）---
+    ["64:ff9b:1::808:808", "local-use NAT64 64:ff9b:1::/48"],
+    ["100::1", "discard-only"],
+    ["fc::1", "reserved 00fc::"],
+    ["fe8::1", "reserved 0fe8::"],
+    ["1fff:ffff::1", "just below 2000::/3"],
+    ["4000::1", "just above 2000::/3"],
+    ["5f00::1", "SRv6 SID"],
+    ["fec0::1", "site-local fec0::/10"],
+    ["ff02::1", "multicast"],
+    // --- 文書用（#374）---
+    ["2001:db8::1", "documentation 2001:db8::/32"],
+    ["2001:db8:ffff::1", "documentation upper"],
+    ["3fff::1", "documentation 3fff::/20 lower"],
+    ["3fff:fff::1", "documentation 3fff::/20 upper"],
   ])("returns true for %s (%s)", (ip) => {
     expect(isSsrfBlocked(ip)).toBe(true);
   });
@@ -67,9 +97,20 @@ describe("isSsrfBlocked", () => {
     // --- IPv6 ---
     ["2606:4700:4700::1111", "Cloudflare public IPv6"],
     ["2001:4860:4860::8888", "Google public IPv6"],
-    ["fec0::1", "IPv6 site-local just above fe80::/10 (not blocked here)"],
+    ["2000::1", "2000::/3 lower"],
+    ["3fff:1000::1", "just above documentation 3fff::/20"],
+    ["2001:db7::1", "just below documentation 2001:db8::/32"],
+    ["2001:db9::1", "just above documentation 2001:db8::/32"],
     // --- IPv4-mapped public ---
     ["::ffff:8.8.8.8", "IPv4-mapped public (dotted)"],
+    ["::ffff:808:808", "IPv4-mapped public (hex)"],
+    // --- 公開の IPv4 を埋め込む形（DNS64 の網では公開サイトがこの形に解決される・#374）---
+    ["64:ff9b::8.8.8.8", "NAT64 public (dotted)"],
+    ["64:ff9b::808:808", "NAT64 public (hex)"],
+    ["::8.8.8.8", "IPv4-compatible public"],
+    ["::ffff:0:808:808", "IPv4-translated public"],
+    ["2002:808:808::1", "6to4 public"],
+    ["2001:0:808:808::f7f7:f7f7", "Teredo: server and client public"],
   ])("returns false for %s (%s)", (ip) => {
     expect(isSsrfBlocked(ip)).toBe(false);
   });

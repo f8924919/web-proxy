@@ -211,10 +211,17 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 初回・追従先の双方から呼ぶ非同期ヘルパーに集約する。
 
 1. `URL` でパース（失敗なら例外）
-2. `dns.promises.lookup(hostname, { all: true, verbatim: true })` で**全アドレス（A / AAAA）**を解決
+2. `URL.hostname` が IPv6 に付ける角括弧を外し、`dns.promises.lookup(hostname, { all: true, verbatim: true })` で**全アドレス（A / AAAA）**を解決する。角括弧付きのままでは `ENOTFOUND` になり、公開の宛先は中継できず、ブロック対象も 403 でなく 502 になる（[#374](https://github.com/f8924919/web-proxy/issues/374)）
 3. 解決した**各 IP** を `isSsrfBlocked` でブロックリスト照合する（[プロキシ機能仕様 §SSRF 対策](../spec/features/proxy.md#ssrf-対策) 参照）。1 つでも一致すれば `SsrfBlockedError` を throw
 
-`isSsrfBlocked(ip)` は `net.isIP` で IPv4 / IPv6 を判定し、それぞれのブロックリスト（IPv4: ループバック / RFC1918 / リンクローカル / CGNAT `100.64.0.0/10` / 未指定。IPv6: `::1` / `fc00::/7` / `fe80::/10` / `::`。IPv4-mapped `::ffff:a.b.c.d` は対応 IPv4 として判定）と照合する純粋関数（[#129](https://github.com/f8924919/web-proxy/issues/129) / [#130](https://github.com/f8924919/web-proxy/issues/130)）。
+`isSsrfBlocked(ip)` は `net.isIP` で IPv4 / IPv6 を判定し、それぞれの規則と照合する純粋関数（[#129](https://github.com/f8924919/web-proxy/issues/129) / [#130](https://github.com/f8924919/web-proxy/issues/130) / [#374](https://github.com/f8924919/web-proxy/issues/374)）。
+
+- **IPv4** はブロックリスト方式（ループバック / RFC1918 / リンクローカル / CGNAT `100.64.0.0/10` / 未指定）。
+- **IPv6** は許可リスト方式。IPv4 を埋め込む形は中の IPv4 を取り出して IPv4 の規則に渡し、それ以外は公開ユニキャスト `2000::/3`（文書用の範囲を除く）だけを許す。遮断する範囲を並べる方式は、並べ忘れた範囲が許可になるので採らない。
+- 判定は、文字列の前方一致ではなく、16bit の値 8 個に展開して行う（`expandV6`）。同じアドレスが、名前解決を通ると `::ffff:127.0.0.1`、URL に直接書くと `::ffff:7f00:1` と、違う表記で届くため。
+- IPv4 と IPv6 で方式が違うので、IPv4 のマルチキャストなどブロックリストに無い IPv4 は、埋め込んだ形でも通る（`::ffff:224.0.0.1`）。
+
+**IP を直接書いた URL を守るのは、この事前検査だけ**である。Node の `net` は宛先が IP なら名前解決を省くため、次節の `connect.lookup` フックは呼ばれない。解決が無いのでリバインディングは起きず、検査した IP がそのまま接続先になる。`browserFetch` の `installSsrfGuard` も、独自に名前解決をせずこの関数を呼び、判定が分かれないようにする。
 
 #### DNS リバインディング / TOCTOU 対策（IP ピン留め・undici `Agent`）
 
@@ -410,7 +417,7 @@ egress IP が支配的なため、最小実装に留める（突破は保証し�
 - **取得**: `page.goto`（`resolveBrowserWaitConfig` の待機）→ settle 待ち → `inlineCssomStyles` 実体化 → **DOM サイズ概算（`measureDomByteLength`）で上限超過なら打ち切り（#144）** → `page.content()`（本文）/ `page.url()`（finalUrl）。失敗時もベストエフォートで収集して返す。
 - **Cookie ウォーミング**: `context.cookies()` を `cookieToSetCookie` で `Set-Cookie` 化し、`text/html` の `Response` ヘッダーへ載せる。以降は `relayBrowse` がこれを `cookieJar.store(...)` で jar へ取り込む（ブラウザへは返さない）。
 - **ライフサイクル**: ブラウザはプロセス内で再利用し、context はリクエストごとに作って確実に close する。同時実行数を上限（`PROXY_BROWSER_MAX_CONCURRENCY`、既定 2）で絞る。
-- **テスト**: 純粋関数（上記）のみ単体テスト対象。ブラウザ I/O は[テスト方針](../testing/policy.md)によりテスト対象外。
+- **テスト**: 純粋関数（上記）を単体テスト対象とする。`installSsrfGuard` は、`playwright` を差し替えてハンドラの判定（中断 / 続行）だけを確かめる（`tests/lib/proxy/ssrfTarget.test.ts`・[テスト方針](../testing/policy.md) §1.3）。それ以外のブラウザ I/O はテスト対象外。
 - **既知の制約（#123）**: 配信する `page.content()` は hydration 後の DOM のため、クライアントの再 hydration で React の hydration エラー（`#418` 等）が console に多発する。実害なし（コンソールノイズ）と切り分け済みで、低減策は体験を壊すリスクから意図的に見送る。詳細は[機能仕様 §既知の制約: クライアント再 hydration](../spec/features/proxy.md#既知の制約-クライアント再-hydration123)。
 
 ---
