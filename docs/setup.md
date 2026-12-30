@@ -108,8 +108,8 @@ NEXT_PUBLIC_BASE_PATH=/proxy/3000
 | `PROXY_BROWSER_SETTLE_MS`       | `1500`        | 読み込み後に DOM 取得まで待つ追加ミリ秒（JS の落ち着き待ち）                                                                                |
 | `PROXY_BROWSER_MAX_CONCURRENCY` | `2`           | 同時に起動するブラウザ context の上限                                                                                                       |
 | `PROXY_BROWSER_CDP_URL`         | （空）        | 設定すると `chromium.launch()` の代わりに外部ブラウザサービスへ `connectOverCDP` で接続（#71）。空なら自前 Chromium をインプロセス起動      |
-| `PROXY_BROWSER_PROXY_SERVER`    | （空）        | 自前ブラウザの上流プロキシ（例 `http://host:port` / `socks5://host:port`）。residential / クリーン IP を通す（#73）。空なら直アクセス       |
-| `PROXY_BROWSER_PROXY_USERNAME`  | （空）        | 上流プロキシのユーザー名（任意）                                                                                                            |
+| `PROXY_BROWSER_PROXY_SERVER`    | （空）        | 自前ブラウザの上流プロキシ（`http://` / `https://` / `socks5://`）。residential / クリーン IP を通す（#73）。空なら直アクセス（§9.4）       |
+| `PROXY_BROWSER_PROXY_USERNAME`  | （空）        | 上流プロキシのユーザー名（任意・`http` / `https` のみ）                                                                                     |
 | `PROXY_BROWSER_PROXY_PASSWORD`  | （空）        | 上流プロキシのパスワード（任意・シークレット）                                                                                              |
 | `PROXY_USER_AGENT`              | （Chrome UA） | ブラウザ・通常中継の双方でターゲットへ送る既定 User-Agent を上書き                                                                          |
 
@@ -330,6 +330,20 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 
 ---
 
+### 8.5 出口フィルタの検査（実際の Chromium）
+
+```bash
+npm run check:egress
+```
+
+ブラウザティアの自前 Chromium が、すべての通信を[出口フィルタ](arch/proxy.md#srclibproxyegressfilterts)に通していることを確かめます。外部と切り離した網の中に「公開」と「内部」のサーバーを立て、転送・WebSocket・Worker・WebRTC などの経路で、内部に届いた通信を数えます。
+
+- 同じページを、フィルタを外した**対照**でも開きます。対照で内部に届かなければ、その経路は確かめられていないので失敗にします。
+- Linux と Node 22.18 以上、非特権の user namespace（`unshare -rnm`）、`ip` / `mount` / `openssl` コマンドが要ります。CI では動かしません。
+- いつ動かすかは [quality.md](quality.md) にあります。
+
+---
+
 ## 9. 本番デプロイ（ブラウザ実行基盤・#71）
 
 ブラウザバック中継（[§5](#ブラウザバック中継browser-backed-fetch任意)）を本番で使う場合のブラウザ実行基盤を定める。`browserFetch` の**インターフェースは不変**で、バックエンドだけを env で差し替える（接合点は `getBrowser()` の 1 関数）。仕様は [spec §ブラウザ実行基盤](spec/features/proxy.md#ブラウザ実行基盤バックエンドの差し替え71)、実装は [arch §ブラウザ実行基盤の差し替え](arch/proxy.md#ブラウザ実行基盤の差し替え純粋関数--getbrowser71)。
@@ -346,6 +360,8 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 | レイテンシ           | ローカル起動分のみ                         | 外部往復が加わる                                                          |
 
 **決定**: 既定は**自前 Chromium 同梱（コンテナ）**。自己完結・無課金で、コンテナ（VPS/クラウド）デプロイ前提に合致する。**egress IP（[#73](https://github.com/f8924919/web-proxy/issues/73)）やアンチボット突破が要件になったときのみ**、`PROXY_BROWSER_CDP_URL` でクリーン IP を持つ外部 CDP サービスへ切り替える（コード変更不要）。
+
+> **内部への到達の遮断（CDP 接続）**: 外部ブラウザの通信は、本アプリの出口フィルタを通らない。中継したページは、**そのブラウザから見える内部のアドレスへ通信できる**（[仕様 §SSRF（不弱化）](spec/features/proxy.md#ssrf不弱化)）。CDP 対応のブラウザを自前で内部網に置く場合は、そのブラウザの網で、内部とクラウドのメタデータ（`169.254.169.254` など）への通信を必ず遮断する。
 
 外部サービスは `connectOverCDP` 互換であれば差し替え可能。代表例（採用時に最新の料金・条件を要確認）:
 
@@ -392,6 +408,8 @@ docker run -p 3000:3000 \
 | 外部ブラウザサービス（CDP） | `PROXY_BROWSER_CDP_URL`（§9.1）                     | IP プール・stealth ごと外部へ委譲。Bright Data 等は residential IP 内蔵 |
 
 - residential プロキシ例: Bright Data / Oxylabs / Smartproxy 等（帯域/IP 数課金）。データセンタープロキシは安価だが bot 判定で弾かれやすく、Google 等には residential が要る。
+- 上流プロキシは `http://` / `https://` / `socks5://` を指定できる。認証は `http` / `https` だけで、`socks4://` は使えない。`https://` の上流の証明書は Node が検証するため、独自の CA を使う場合は `NODE_EXTRA_CA_CERTS` で渡す。
+- **上流プロキシを足しても、内部への到達の遮断は強くならない。** 宛先の検査は本アプリの出口フィルタが行い、上流はホスト名を解決し直す。内部網に届く場所に上流を置く場合は、上流の側でも内部宛てを拒否する。
 - どちらも**規約・法令順守はデプロイ運用者の責任**。対象サイトの利用規約、residential プロキシ事業者の利用規約・取得元 IP の正当性を確認すること。
 
 #### stealth（ヘッドレス検出回避・組み込み軽量）

@@ -414,16 +414,14 @@ export function nextRedirectMethod(
     : { method: "GET", sendBody: false };
 }
 
-// URL を DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を throw する。
-// 初回・リダイレクト追従先の双方から呼ぶ（#26）。browserFetch のサブリクエスト
-// 傍受からも再利用するため公開する（#69）。解決しうる全アドレス（A / AAAA）を
-// 検査し、1 つでもブロック対象なら遮断する（#130）。
-export async function assertSsrfAllowed(url: string): Promise<void> {
+// ホスト名（または IP の文字列）を解決し、検査済みの全アドレスを返す。1 つでもブロック対象が
+// あれば SsrfBlockedError を throw する（#130）。返したアドレスへそのまま接続すれば、検査した IP と
+// 接続する IP が一致する（egressFilter.ts が使う）。
+export async function resolveSsrfAllowed(
+  hostname: string
+): Promise<{ address: string; family: number }[]> {
   // URL.hostname は IPv6 を角括弧付き（[::1]）で返し、そのままでは名前解決が失敗する（#374）。
-  // IP を直接書いた URL では、接続時に connect.lookup フックが呼ばれない（Node の net が
-  // 名前解決を省く）。その宛先を守るのはこの検査だけになる。
-  const hostname = new URL(url).hostname.replace(/^\[(.*)\]$/, "$1");
-  const addresses = await dns.lookup(hostname, {
+  const addresses = await dns.lookup(hostname.replace(/^\[(.*)\]$/, "$1"), {
     all: true,
     verbatim: true,
   });
@@ -431,6 +429,16 @@ export async function assertSsrfAllowed(url: string): Promise<void> {
   if (blocked) {
     throw new SsrfBlockedError(blocked);
   }
+  return addresses;
+}
+
+// URL を DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を throw する。
+// 初回・リダイレクト追従先の双方から呼ぶ（#26）。browserFetch の要求の傍受と、遷移先の
+// 再検査からも再利用するため公開する（#69）。
+// IP を直接書いた URL では、接続時に connect.lookup フックが呼ばれない（Node の net が
+// 名前解決を省く）。中継ティアでその宛先を守るのは、この検査だけになる（#374）。
+export async function assertSsrfAllowed(url: string): Promise<void> {
+  await resolveSsrfAllowed(new URL(url).hostname);
 }
 
 // connect.lookup の判定中心部（純粋関数・#129）。接続時に解決されたアドレス配列と、

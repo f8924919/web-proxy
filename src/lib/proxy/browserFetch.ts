@@ -4,11 +4,13 @@
 // あわせてブラウザが取得した Cookie を Set-Cookie 化して返す（セッションウォーミング）。
 // 仕様: docs/spec/features/proxy.md §ブラウザバック中継（browser-backed fetch）
 // 対応 Issue: #69
-import type { Browser, BrowserContext } from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright";
+import { startEgressFilter } from "./egressFilter";
 import {
   assertSsrfAllowed,
   DEFAULT_USER_AGENT,
   BodyTooLargeError,
+  SsrfBlockedError,
   maxBufferBytesFromEnv,
   type ProxyFetchResult,
   type ProxyRequestOptions,
@@ -114,6 +116,15 @@ export function browserProxyFromEnv(
 // 自前 chromium.launch() に渡す Chrome フラグ（CDP 接続時は外部サービス側に委譲）。
 export const STEALTH_LAUNCH_ARGS = [
   "--disable-blink-features=AutomationControlled",
+];
+
+// WebRTC の UDP は、プロキシを指定してもそれを通らずに出ていく。これを止めて、出口フィルタを
+// 迂回させない（TCP は CONNECT としてフィルタを通る）。有効な名前は実行ファイルで異なり
+// （headless shell は force の付く方、通常の Chromium は付かない方）、効かない名前は警告なしに
+// 無視されるため、両方を渡す。
+export const EGRESS_LAUNCH_ARGS = [
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 
 // 全 context へ注入し、ページのスクリプト実行前に navigator.webdriver を隠す init script。
@@ -265,32 +276,47 @@ let launching: Promise<Browser> | null = null;
 
 async function getBrowser(): Promise<Browser> {
   if (sharedBrowser?.isConnected()) return sharedBrowser;
-  if (!launching) {
-    // Playwright は遅延ロード（ティアが使われない限り読み込まない）。
-    // バックエンド（#71）: PROXY_BROWSER_CDP_URL があれば外部サービスへ connectOverCDP、
-    // 無ければ自前 Chromium をインプロセス起動する。呼び出し側は不変。
-    const backend = browserBackendFromEnv();
-    // 自前 launch のみ stealth フラグと上流プロキシ（クリーン IP）を適用する（#73）。
-    // CDP 接続は外部サービス側の stealth / IP プールに委ねる。
-    const proxy = browserProxyFromEnv();
-    launching = import("playwright").then(({ chromium }) =>
-      backend.mode === "cdp"
-        ? chromium.connectOverCDP(backend.endpoint)
-        : chromium.launch({
-            args: STEALTH_LAUNCH_ARGS,
-            ...(proxy ? { proxy } : {}),
-          })
-    );
+  launching ??= (async () => {
+    try {
+      const browser = await openBrowser();
+      sharedBrowser = browser;
+      // 切断時（外部 CDP の idle 切断・自前のクラッシュ等）は共有参照を捨て、
+      // 次回呼び出しで再接続・再起動させる（stale 参照・リーク防止）。
+      browser.once("disconnected", () => {
+        if (sharedBrowser === browser) sharedBrowser = null;
+      });
+      return browser;
+    } finally {
+      // 失敗したときも戻す。残すと、一度の失敗でブラウザティアが使えないままになる。
+      launching = null;
+    }
+  })();
+  return launching;
+}
+
+// バックエンド（#71）に従ってブラウザを用意する。PROXY_BROWSER_CDP_URL があれば外部サービスへ
+// connectOverCDP、無ければ自前 Chromium をインプロセス起動する。
+async function openBrowser(): Promise<Browser> {
+  // Playwright は遅延ロード（ティアが使われない限り読み込まない）。
+  const { chromium } = await import("playwright");
+  const backend = browserBackendFromEnv();
+  // stealth / IP プール（#73）と、内部への接続の遮断は、外部サービス側に委ねる。
+  if (backend.mode === "cdp") return chromium.connectOverCDP(backend.endpoint);
+
+  // 自前 Chromium の通信は、必ず出口フィルタを通す。上流プロキシ（#73）はフィルタの先につなぐ。
+  // フィルタを用意できなければ、検査のないまま起動せずに失敗させる。
+  const filter = await startEgressFilter(browserProxyFromEnv());
+  try {
+    const browser = await chromium.launch({
+      args: [...STEALTH_LAUNCH_ARGS, ...EGRESS_LAUNCH_ARGS],
+      proxy: filter.proxy,
+    });
+    browser.once("disconnected", () => filter.close());
+    return browser;
+  } catch (err) {
+    filter.close();
+    throw err;
   }
-  const browser = await launching;
-  launching = null;
-  sharedBrowser = browser;
-  // 切断時（外部 CDP の idle 切断・自前のクラッシュ等）は共有参照を捨て、
-  // 次回呼び出しで再接続・再起動させる（stale 参照・リーク防止）。
-  browser.once("disconnected", () => {
-    if (sharedBrowser === browser) sharedBrowser = null;
-  });
-  return browser;
 }
 
 // 同時に起動する context 数を上限で絞る簡易セマフォ。
@@ -316,17 +342,17 @@ function releaseSlot(): void {
   if (next) next();
 }
 
-// ブラウザの全サブリクエストに SSRF チェックを適用する route ハンドラを仕込む。
+// ブラウザの要求に SSRF チェックを適用する route ハンドラを仕込む。
 // 解決後 IP がブロック対象なら中断する（http(s) のみ対象、それ以外は素通し）。
+// 転送先のホップ・WebSocket・先読みではハンドラが呼ばれない。自前 Chromium でそれらを止めるのは
+// 出口フィルタで、これは CDP 接続のための検査と、多層防御として残す。
 async function installSsrfGuard(context: BrowserContext): Promise<void> {
   await context.route("**/*", async (route) => {
     const reqUrl = route.request().url();
     try {
       const { protocol } = new URL(reqUrl);
       if (protocol === "http:" || protocol === "https:") {
-        // 中継ティアと同じ検査を使う（#374）。Chromium は接続時に自前で再解決するため
-        // IP ピン留めはできず、リバインディングの残存窓がある
-        // （#129。docs/spec/features/proxy.md §SSRF（不弱化））。
+        // 中継ティアと同じ検査を使う（#374）。
         await assertSsrfAllowed(reqUrl);
       }
     } catch {
@@ -336,6 +362,37 @@ async function installSsrfGuard(context: BrowserContext): Promise<void> {
     }
     await route.continue();
   });
+}
+
+// ページが本文（メインフレーム）として開こうとした URL を記録する。転送の各ホップも含む。
+function recordNavigations(page: Page): string[] {
+  const urls: string[] = [];
+  page.on("request", (request) => {
+    if (!request.isNavigationRequest()) return;
+    try {
+      if (request.frame() !== page.mainFrame()) return;
+    } catch {
+      // どのフレームか分からない要求は、除外せずに検査へ回す。
+    }
+    urls.push(request.url());
+  });
+  return urls;
+}
+
+// 開いた URL のどれかが遮断対象なら SsrfBlockedError を throw する。自前 Chromium では接続は
+// 出口フィルタが止めており、これは 403 として返すための判定。CDP 接続では、内部の本文を返さない
+// ための検査になる（接続そのものは止められない）。
+async function assertNavigationsAllowed(urls: string[]): Promise<void> {
+  const origins = new Set(
+    urls.filter((u) => /^https?:/i.test(u)).map((u) => new URL(u).origin)
+  );
+  const results = await Promise.allSettled([...origins].map(assertSsrfAllowed));
+  const errors = results.flatMap((r) =>
+    r.status === "rejected" ? [r.reason as unknown] : []
+  );
+  // 名前解決の失敗が混ざっても、遮断を優先する。
+  const error = errors.find((e) => e instanceof SsrfBlockedError) ?? errors[0];
+  if (error) throw error;
 }
 
 // ブラウザバック中継本体。proxyFetch と同じ {response, finalUrl} を返す。
@@ -362,53 +419,86 @@ export async function browserFetch(
     await installSsrfGuard(context);
 
     const page = await context.newPage();
-    const { waitUntil, timeoutMs, settleMs } = resolveBrowserWaitConfig();
-
-    let status = 200;
+    const navigations = recordNavigations(page);
+    let result: ProxyFetchResult;
     try {
-      const resp = await page.goto(url, { waitUntil, timeout: timeoutMs });
-      status = resp?.status() ?? 200;
-    } catch {
-      // タイムアウト・読み込み失敗でも収集済み DOM をベストエフォートで返す（#39）。
+      result = await capturePage(page, context, url);
+    } catch (err) {
+      // 遷移と重なると本文の取得が例外になる。遮断が理由なら、そちらを伝える。
+      await assertNavigationsAllowed([...navigations, page.url()]).catch(
+        (blocked: unknown) => {
+          if (blocked instanceof SsrfBlockedError) throw blocked;
+        }
+      );
+      throw err;
     }
-    // JS の落ち着きを待ってから DOM を取る。
-    await page.waitForTimeout(settleMs).catch(() => {});
-
-    const finalUrl = page.url();
-    // page.content() の前に CSSOM 注入 CSS / adoptedStyleSheets を DOM へ実体化する（#120）。
-    // CSS-in-JS サイトで CSS が欠落しレイアウトが崩れるのを防ぐ。失敗しても DOM 取得は続行する。
-    // page.evaluate は関数ソースをシリアライズしてブラウザ context で実行するため、自己完結した
-    // inlineCssomStyles の参照を直接渡す（ラッパー () => inlineCssomStyles() は閉包参照を解決できず
-    // ブラウザ側で ReferenceError になる）。引数なし呼び出しで doc は既定の document を使う。
-    await page.evaluate(inlineCssomStyles as () => void).catch(() => {});
-
-    // page.content() で描画済み DOM を Node ヒープへ全量転送する前に、ブラウザ context 内で
-    // DOM の UTF-8 バイト数を概算し、上限（#134 と同じ PROXY_MAX_BUFFER_BYTES）超過なら
-    // 取得を打ち切る（#144）。readTextWithLimit は page.content() 後の Node 側文字列にしか
-    // 効かず、ブラウザティアではメモリ常駐が「手遅れ」になるため。測定が失敗したら 0（上限内）
-    // とみなして続行し、後段の readTextWithLimit を安全網に残す（ベストエフォート）。
-    const domByteLength = await page
-      .evaluate(measureDomByteLength as () => number)
-      .catch(() => 0);
-    if (domSizeExceedsLimit(domByteLength, maxBufferBytesFromEnv())) {
-      throw new BodyTooLargeError();
-    }
-
-    const html = await page.content();
-
-    // ブラウザの cookie jar を Set-Cookie 化して返す（呼び出し側が cookieJar へ取り込む・#151 Phase 1）。
-    const headers = new Headers();
-    headers.set("Content-Type", "text/html; charset=utf-8");
-    for (const c of await context.cookies()) {
-      headers.append("Set-Cookie", cookieToSetCookie(c));
-    }
-
-    return {
-      response: new Response(html, { status, headers }),
-      finalUrl,
-    };
+    // 本文を取った後に検査する。goto の後の遷移（JS・meta refresh）は、取得の直前まで起きうる。
+    await assertNavigationsAllowed([
+      ...navigations,
+      result.finalUrl,
+      page.url(),
+    ]);
+    return result;
   } finally {
     await context?.close().catch(() => {});
     releaseSlot();
   }
+}
+
+// ページを開き、描画済みの DOM と Cookie を取り出す。
+async function capturePage(
+  page: Page,
+  context: BrowserContext,
+  url: string
+): Promise<ProxyFetchResult> {
+  const { waitUntil, timeoutMs, settleMs } = resolveBrowserWaitConfig();
+
+  let status = 200;
+  try {
+    const resp = await page.goto(url, { waitUntil, timeout: timeoutMs });
+    status = resp?.status() ?? 200;
+  } catch {
+    // タイムアウト・読み込み失敗でも収集済み DOM をベストエフォートで返す（#39）。
+  }
+  // JS の落ち着きを待ってから DOM を取る。
+  await page.waitForTimeout(settleMs).catch(() => {});
+
+  const finalUrl = page.url();
+  // 何も読み込めていない（about:blank / chrome-error://）なら、空のページを成功として返さず、
+  // 呼び出し側の中継ティアへのフォールバックに任せる。
+  if (!/^https?:/i.test(finalUrl)) {
+    throw new Error(`Browser navigation failed: ${finalUrl}`);
+  }
+  // page.content() の前に CSSOM 注入 CSS / adoptedStyleSheets を DOM へ実体化する（#120）。
+  // CSS-in-JS サイトで CSS が欠落しレイアウトが崩れるのを防ぐ。失敗しても DOM 取得は続行する。
+  // page.evaluate は関数ソースをシリアライズしてブラウザ context で実行するため、自己完結した
+  // inlineCssomStyles の参照を直接渡す（ラッパー () => inlineCssomStyles() は閉包参照を解決できず
+  // ブラウザ側で ReferenceError になる）。引数なし呼び出しで doc は既定の document を使う。
+  await page.evaluate(inlineCssomStyles as () => void).catch(() => {});
+
+  // page.content() で描画済み DOM を Node ヒープへ全量転送する前に、ブラウザ context 内で
+  // DOM の UTF-8 バイト数を概算し、上限（#134 と同じ PROXY_MAX_BUFFER_BYTES）超過なら
+  // 取得を打ち切る（#144）。readTextWithLimit は page.content() 後の Node 側文字列にしか
+  // 効かず、ブラウザティアではメモリ常駐が「手遅れ」になるため。測定が失敗したら 0（上限内）
+  // とみなして続行し、後段の readTextWithLimit を安全網に残す（ベストエフォート）。
+  const domByteLength = await page
+    .evaluate(measureDomByteLength as () => number)
+    .catch(() => 0);
+  if (domSizeExceedsLimit(domByteLength, maxBufferBytesFromEnv())) {
+    throw new BodyTooLargeError();
+  }
+
+  const html = await page.content();
+
+  // ブラウザの cookie jar を Set-Cookie 化して返す（呼び出し側が cookieJar へ取り込む・#151 Phase 1）。
+  const headers = new Headers();
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  for (const c of await context.cookies()) {
+    headers.append("Set-Cookie", cookieToSetCookie(c));
+  }
+
+  return {
+    response: new Response(html, { status, headers }),
+    finalUrl,
+  };
 }

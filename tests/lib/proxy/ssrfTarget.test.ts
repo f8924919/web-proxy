@@ -39,32 +39,84 @@ jest.mock("dns/promises", () => {
 type RouteHandler = (route: unknown) => Promise<void>;
 let routeHandler: RouteHandler | null = null;
 
+// ページの動きの差し替え。visit は、その時点で要求が出たことを browserFetch へ知らせる。
+type Visit = (
+  url: string,
+  options?: { frame?: unknown; navigation?: boolean }
+) => void;
+interface PageScript {
+  url?: string;
+  onGoto?: (visit: Visit) => void;
+  onContent?: (visit: Visit) => void;
+}
+let pageScript: PageScript = {};
+let disconnect: (() => void)[] = [];
+
+const mockBrowser = () => ({
+  isConnected: () => true,
+  once: (_event: string, listener: () => void) => disconnect.push(listener),
+  newContext: async () => ({
+    addInitScript: async () => {},
+    route: async (_pattern: string, handler: RouteHandler) => {
+      routeHandler = handler;
+    },
+    cookies: async () => [],
+    close: async () => {},
+    newPage: async () => {
+      const mainFrame = {};
+      let onRequest: (request: unknown) => void = () => {};
+      const visit: Visit = (url, options = {}) =>
+        onRequest({
+          url: () => url,
+          isNavigationRequest: () => options.navigation ?? true,
+          frame: () => {
+            if (options.frame === "throws") throw new Error("no frame");
+            return options.frame ?? mainFrame;
+          },
+        });
+      return {
+        on: (_event: string, listener: typeof onRequest) => {
+          onRequest = listener;
+        },
+        mainFrame: () => mainFrame,
+        goto: async () => {
+          pageScript.onGoto?.(visit);
+          return { status: () => 200 };
+        },
+        waitForTimeout: async () => {},
+        url: () => pageScript.url ?? "http://93.184.216.34/",
+        evaluate: async () => 0,
+        content: async () => {
+          pageScript.onContent?.(visit);
+          return "<html></html>";
+        },
+      };
+    },
+  }),
+});
+const mockLaunch = jest.fn();
+const mockConnectOverCDP = jest.fn();
 jest.mock("playwright", () => ({
   chromium: {
-    launch: async () => ({
-      isConnected: () => true,
-      once: () => {},
-      newContext: async () => ({
-        addInitScript: async () => {},
-        route: async (_pattern: string, handler: RouteHandler) => {
-          routeHandler = handler;
-        },
-        cookies: async () => [],
-        close: async () => {},
-        newPage: async () => ({
-          goto: async () => ({ status: () => 200 }),
-          waitForTimeout: async () => {},
-          url: () => "http://93.184.216.34/",
-          evaluate: async () => 0,
-          content: async () => "<html></html>",
-        }),
-      }),
-    }),
+    launch: (...args: unknown[]) => mockLaunch(...args),
+    connectOverCDP: (...args: unknown[]) => mockConnectOverCDP(...args),
   },
 }));
 
+import http from "node:http";
 import { proxyFetch, SsrfBlockedError } from "@/lib/proxy/fetch";
 import { browserFetch } from "@/lib/proxy/browserFetch";
+
+beforeEach(() => {
+  pageScript = {};
+  mockLaunch.mockReset().mockImplementation(async () => mockBrowser());
+  mockConnectOverCDP.mockReset().mockImplementation(async () => mockBrowser());
+});
+// 共有ブラウザとフィルタを捨て、次のテストを起動からやり直す。
+afterEach(() => {
+  disconnect.forEach((listener) => listener());
+  disconnect = [];
+});
 
 const BLOCKED = [
   // Issue #374 が挙げる IPv6 の直接指定
@@ -133,6 +185,139 @@ describe("proxyFetch の宛先の検査（#374）", () => {
   });
 });
 
+beforeAll(() => {
+  process.env.PROXY_BROWSER_SETTLE_MS = "0";
+});
+afterAll(() => {
+  delete process.env.PROXY_BROWSER_SETTLE_MS;
+});
+
+describe("ブラウザティアの出口フィルタの配線", () => {
+  afterEach(() => {
+    delete process.env.PROXY_BROWSER_PROXY_SERVER;
+    jest.restoreAllMocks();
+  });
+
+  const status = (port: string) =>
+    new Promise<number | string>((resolve) => {
+      http
+        .get({ host: "127.0.0.1", port, path: "http://public.test/" }, (res) =>
+          resolve(res.statusCode!)
+        )
+        .on("error", (err: NodeJS.ErrnoException) => resolve(err.code!));
+    });
+
+  test("Chromium を、動いているフィルタと WebRTC の引数つきで起動する", async () => {
+    await browserFetch(ORIGIN);
+    const { proxy, args } = mockLaunch.mock.calls[0][0];
+    expect(proxy).toEqual({
+      server: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/),
+      bypass: "<-loopback>",
+      username: expect.any(String),
+      password: expect.stringMatching(/.{32}/),
+    });
+    expect(args).toEqual(
+      expect.arrayContaining([
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+      ])
+    );
+    const { port } = new URL(proxy.server);
+    expect(await status(port)).toBe(407);
+    // ブラウザが切れたら、フィルタも閉じる。
+    disconnect.forEach((listener) => listener());
+    expect(await status(port)).toBe("ECONNREFUSED");
+  });
+
+  test("上流プロキシは Chromium へ渡さず、フィルタの先につなぐ", async () => {
+    process.env.PROXY_BROWSER_PROXY_SERVER = "http://upstream.test:3128";
+    await browserFetch(ORIGIN);
+    expect(mockLaunch.mock.calls[0][0].proxy.server).toMatch(/127\.0\.0\.1/);
+  });
+
+  test("フィルタを用意できなければ Chromium を起動せずに失敗し、次の要求でやり直す", async () => {
+    process.env.PROXY_BROWSER_PROXY_SERVER = "socks4://upstream.test:1080";
+    await expect(browserFetch(ORIGIN)).rejects.toThrow(/scheme/);
+    delete process.env.PROXY_BROWSER_PROXY_SERVER;
+    jest.spyOn(http, "createServer").mockImplementationOnce(() => {
+      throw new Error("no server");
+    });
+    await expect(browserFetch(ORIGIN)).rejects.toThrow("no server");
+    expect(mockLaunch).not.toHaveBeenCalled();
+    await expect(browserFetch(ORIGIN)).resolves.toBeDefined();
+  });
+
+  test("Chromium の起動に失敗したらフィルタを閉じ、次の要求でやり直す", async () => {
+    mockLaunch.mockRejectedValueOnce(new Error("no chromium"));
+    await expect(browserFetch(ORIGIN)).rejects.toThrow("no chromium");
+    const { port } = new URL(mockLaunch.mock.calls[0][0].proxy.server);
+    expect(await status(port)).toBe("ECONNREFUSED");
+    await expect(browserFetch(ORIGIN)).resolves.toBeDefined();
+  });
+});
+
+describe.each(["launch", "cdp"])("本文を返す前の遷移先の検査（%s）", (mode) => {
+  beforeEach(() => {
+    if (mode === "cdp") process.env.PROXY_BROWSER_CDP_URL = "ws://cdp.test/";
+  });
+  afterEach(() => {
+    delete process.env.PROXY_BROWSER_CDP_URL;
+    expect(mockConnectOverCDP).toHaveBeenCalledTimes(mode === "cdp" ? 1 : 0);
+  });
+  const blocked = () =>
+    expect(browserFetch(ORIGIN)).rejects.toBeInstanceOf(SsrfBlockedError);
+
+  test("goto の転送先が内部なら遮断する", async () => {
+    pageScript.onGoto = (visit) => {
+      visit(ORIGIN);
+      visit("http://10.0.0.1/secret");
+    };
+    await blocked();
+  });
+
+  test("本文を取っている間に始まった遷移も拾う", async () => {
+    pageScript.onContent = (visit) => visit("http://internal.test/");
+    await blocked();
+  });
+
+  test("遷移と重なって本文の取得が例外になっても、遮断として伝える", async () => {
+    pageScript.onContent = (visit) => {
+      visit("http://unresolvable.test/");
+      visit("http://10.0.0.1/secret");
+      throw new Error("the page is navigating");
+    };
+    await blocked();
+  });
+
+  test("要求として現れなくても、最後の URL が内部なら遮断する", async () => {
+    pageScript.url = "http://127.0.0.1/secret";
+    await blocked();
+  });
+
+  test("どのフレームか分からない遷移は、検査の対象にする", async () => {
+    pageScript.onGoto = (visit) =>
+      visit("http://10.0.0.1/", { frame: "throws" });
+    await blocked();
+  });
+
+  test("サブフレームとサブリソースが内部を指しても、ページは返す", async () => {
+    pageScript.onGoto = (visit) => {
+      visit("http://10.0.0.1/", { frame: {} });
+      visit("http://10.0.0.1/", { navigation: false });
+    };
+    const { finalUrl } = await browserFetch(ORIGIN);
+    expect(finalUrl).toBe("http://93.184.216.34/");
+  });
+
+  test.each(["about:blank", "chrome-error://chromewebdata/"])(
+    "何も読み込めていない（%s）なら、空のページを返さず失敗する",
+    async (url) => {
+      pageScript.url = url;
+      await expect(browserFetch(ORIGIN)).rejects.toThrow(/navigation failed/);
+    }
+  );
+});
+
 describe("ブラウザティアのサブリクエストの検査（#374）", () => {
   // context.route へ渡されたハンドラを取り出し、要求の URL ごとに結果を見る。
   async function judge(url: string): Promise<string[]> {
@@ -146,12 +331,6 @@ describe("ブラウザティアのサブリクエストの検査（#374）", () 
     return actions;
   }
 
-  beforeAll(() => {
-    process.env.PROXY_BROWSER_SETTLE_MS = "0";
-  });
-  afterAll(() => {
-    delete process.env.PROXY_BROWSER_SETTLE_MS;
-  });
   beforeEach(() => {
     routeHandler = null;
   });
