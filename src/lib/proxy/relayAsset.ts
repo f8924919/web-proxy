@@ -152,11 +152,7 @@ export async function relayAsset(
     // 中継 Cookie はブラウザへ返さず、リダイレクト追従後の最終 URL の origin（書き換え基準
     // baseUrl と揃える。#42）をキーに jar へ格納する（#151 Phase 1）。新規セッションなら
     // __pxy_sid を発行する。
-    cookieJar.store(
-      session.id,
-      new URL(finalUrl).origin,
-      setCookiesFromHeaders(res.headers)
-    );
+    cookieJar.store(session.id, finalUrl, setCookiesFromHeaders(res.headers));
     const outHeaders = sanitizeHeaders(res.headers, finalUrl);
     if (session.isNew) {
       outHeaders.append(

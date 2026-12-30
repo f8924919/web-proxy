@@ -7,6 +7,9 @@ import {
   shouldUseBrowser,
   resolveBrowserWaitConfig,
   cookieToSetCookie,
+  cookieBelongsToHost,
+  diffCookies,
+  type BrowserCookie,
   browserBackendFromEnv,
   browserProxyFromEnv,
   STEALTH_LAUNCH_ARGS,
@@ -166,6 +169,133 @@ describe("cookieToSetCookie", () => {
   test("omits Expires for a session cookie (expires = -1)", () => {
     const out = cookieToSetCookie({ name: "sid", value: "abc", expires: -1 });
     expect(out.toLowerCase()).not.toContain("expires=");
+  });
+
+  test("サブドメインにも送る Cookie だけ Domain を付け、Partitioned も残す", () => {
+    const base = { name: "sid", value: "abc" };
+    expect(cookieToSetCookie({ ...base, domain: "a.example" })).toBe(
+      "sid=abc; Path=/"
+    );
+    expect(
+      cookieToSetCookie({
+        ...base,
+        domain: ".a.example",
+        partitionKey: "https://a.example",
+      })
+    ).toBe("sid=abc; Path=/; Domain=a.example; Partitioned");
+  });
+
+  test("非 ASCII の値を、ヘッダーに載せられる UTF-8 のバイト列にする", () => {
+    const out = cookieToSetCookie({ name: "city", value: "東京" });
+    expect(() => new Headers({ "set-cookie": out })).not.toThrow();
+    expect(Buffer.from(out, "latin1").toString("utf8")).toBe(
+      "city=東京; Path=/"
+    );
+  });
+});
+
+describe("cookieBelongsToHost", () => {
+  test.each([
+    ["a.example", "a.example", true],
+    ["a.example", "www.a.example", false],
+    [".a.example", "a.example", true],
+    [".a.example", "www.a.example", true],
+    [".a.example", "nota.example", false],
+    [".www.a.example", "a.example", false],
+    [undefined, "a.example", false],
+  ])("%p の Cookie は %s に %p", (domain, host, expected) => {
+    expect(cookieBelongsToHost({ domain }, host)).toBe(expected);
+  });
+});
+
+describe("diffCookies", () => {
+  const cookie = (over: Partial<BrowserCookie> = {}): BrowserCookie => ({
+    name: "sid",
+    value: "1",
+    domain: "a.example",
+    path: "/",
+    expires: -1,
+    httpOnly: true,
+    secure: true,
+    ...over,
+  });
+  const FINAL = "https://a.example/page";
+
+  test("変わっていない Cookie は、更新と分けて返す", () => {
+    expect(diffCookies([cookie()], [cookie()], FINAL)).toEqual({
+      updated: [],
+      unchanged: [cookie()],
+      removed: [],
+    });
+  });
+
+  test.each([{ value: "2" }, { expires: 1900000000 }, { httpOnly: false }])(
+    "%p の変化は更新として返す",
+    (change) => {
+      const after = [cookie(change)];
+      expect(diffCookies([cookie()], after, FINAL)).toEqual({
+        updated: after,
+        unchanged: [],
+        removed: [],
+      });
+    }
+  );
+
+  test("同じ名前でも、別の Path・Domain・区画のものは別の Cookie として返す", () => {
+    const added = [
+      cookie({ path: "/p" }),
+      cookie({ domain: ".a.example" }),
+      cookie({ partitionKey: "https://a.example" }),
+    ];
+    expect(diffCookies([cookie()], [cookie(), ...added], FINAL)).toEqual({
+      updated: added,
+      unchanged: [cookie()],
+      removed: [],
+    });
+  });
+
+  test("第三者の Cookie は返さない（#256）", () => {
+    const after = [
+      cookie({ domain: "ads.example" }),
+      cookie({ domain: ".ads.example" }),
+      cookie({ domain: "www.a.example" }),
+    ];
+    expect(diffCookies([], after, FINAL).updated).toEqual([]);
+  });
+
+  test("別のサイトで終わったら、対象の Cookie を返さない", () => {
+    const before = [cookie()];
+    const after = [cookie({ value: "2" }), cookie({ domain: "b.example" })];
+    expect(diffCookies(before, after, "https://b.example/")).toEqual({
+      updated: [after[1]],
+      unchanged: [],
+      removed: [],
+    });
+  });
+
+  test("http で終わったら、Secure の Cookie を返さない", () => {
+    const plain = cookie({ name: "plain", secure: false });
+    expect(
+      diffCookies([], [cookie(), plain], "http://a.example/").updated
+    ).toEqual([plain]);
+  });
+
+  test("変わっていないものも、最終ページのホストに送られるものだけを返す", () => {
+    const wide = cookie({ domain: ".a.example" });
+    const all = [cookie(), wide];
+    const unchanged = (url: string) => diffCookies(all, all, url).unchanged;
+    expect(unchanged("https://www.a.example/")).toEqual([wide]);
+    expect(unchanged("https://b.example/")).toEqual([]);
+    expect(unchanged("http://a.example/")).toEqual([]);
+  });
+
+  test("無くなった Cookie は、別のサイトで終わっても削除として返す", () => {
+    const before = [cookie()];
+    expect(diffCookies(before, [], "https://b.example/")).toEqual({
+      updated: [],
+      unchanged: [],
+      removed: before,
+    });
   });
 });
 

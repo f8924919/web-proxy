@@ -406,3 +406,105 @@ describe("自動ティア昇格の失敗時の巻き戻し（#253）", () => {
     expect(sidCookies).toHaveLength(1);
   });
 });
+
+describe("ブラウザティアと jar の間の Cookie の受け渡し", () => {
+  const ORIGIN = "https://cookies.example";
+  const page = (setCookies: string[] = []) => ({
+    response: new Response("<html><body>x</body></html>", {
+      headers: [
+        ["content-type", "text/html"],
+        ...setCookies.map((c): [string, string] => ["set-cookie", c]),
+      ],
+    }),
+    finalUrl: `${ORIGIN}/app/page`,
+  });
+  let seq = 0;
+  const newSession = (setCookies: string[]) => {
+    const session = { id: `sid-handover-${++seq}`, isNew: false };
+    cookieJar.store(session.id, `${ORIGIN}/app/login`, setCookies);
+    return session;
+  };
+  const target = () => new URL(`${ORIGIN}/app/${seq}`);
+
+  test("対象の origin の Cookie を属性つきで渡し、削除と更新を反映する", async () => {
+    const session = newSession(["a=1; HttpOnly", "gone=1", "b=1"]);
+    cookieJar.store(session.id, "https://other.example/", ["other=1"]);
+    mockBrowserFetch.mockResolvedValueOnce({
+      ...page(["b=2; Path=/"]),
+      removedCookies: [{ name: "gone", value: "1" }],
+    });
+
+    const headers = { authorization: "Basic x" };
+    await relayBrowse(target(), { headers }, true, false, nextIp(), session);
+
+    const [, options] = mockBrowserFetch.mock.calls[0];
+    expect(options?.headers).toEqual(headers);
+    expect(options?.cookies).toEqual([
+      expect.objectContaining({ name: "a", httpOnly: true, path: "/app" }),
+      expect.objectContaining({ name: "gone", httpOnly: false }),
+      expect.objectContaining({ name: "b" }),
+    ]);
+    expect(cookieJar.cookieHeader(session.id, ORIGIN)).toBe("a=1; b=2");
+  });
+
+  test("同じサイトの別の origin で終わったら、そちらの jar にも反映する", async () => {
+    const WWW = "https://www.cookies.example";
+    const session = newSession(["gone=1", "own=1", "same=1", "kept=1"]);
+    cookieJar.store(session.id, WWW, ["gone=1", "own=1", "kept=newer"]);
+    mockBrowserFetch.mockResolvedValueOnce({
+      ...page(["added=1"]),
+      finalUrl: `${WWW}/`,
+      removedCookies: [
+        { name: "gone", value: "1", domain: ".cookies.example" },
+        { name: "own", value: "1", domain: "cookies.example" },
+      ],
+      unchangedCookies: ["same=1", "kept=1"],
+    });
+
+    await relayBrowse(target(), undefined, true, false, nextIp(), session);
+
+    expect(cookieJar.cookieHeader(session.id, ORIGIN)).toBe("same=1; kept=1");
+    expect(cookieJar.cookieHeader(session.id, WWW)).toBe(
+      "own=1; kept=newer; same=1; added=1"
+    );
+  });
+
+  test("同じ origin で終わったら、変わらなかった Cookie は書き戻さない", async () => {
+    const session = newSession(["a=1"]);
+    mockBrowserFetch.mockImplementationOnce(async () => {
+      cookieJar.remove(session.id, ORIGIN, [{ name: "a", value: "1" }]);
+      return { ...page(), unchangedCookies: ["a=1"] };
+    });
+    await relayBrowse(target(), undefined, true, false, nextIp(), session);
+    expect(cookieJar.cookieHeader(session.id, ORIGIN)).toBe("");
+  });
+
+  test("自動昇格では、直前の中継ティアの応答で得た Cookie も渡す", async () => {
+    const saved = process.env.PROXY_BROWSER_AUTO_PROMOTE;
+    process.env.PROXY_BROWSER_AUTO_PROMOTE = "true";
+    try {
+      const session = newSession(["a=1"]);
+      const { response, finalUrl } = page(["fresh=1"]);
+      mockProxyFetch.mockResolvedValueOnce({
+        response: new Response(response.body, {
+          status: 403,
+          headers: response.headers,
+        }),
+        finalUrl,
+      });
+      mockBrowserFetch.mockResolvedValueOnce({
+        ...page(),
+        removedCookies: [{ name: "a", value: "1" }],
+      });
+
+      await relayBrowse(target(), undefined, false, true, nextIp(), session);
+
+      const [, options] = mockBrowserFetch.mock.calls[0];
+      expect(options?.cookies?.map((c) => c.name)).toEqual(["a", "fresh"]);
+      expect(cookieJar.cookieHeader(session.id, ORIGIN)).toBe("fresh=1");
+    } finally {
+      if (saved === undefined) delete process.env.PROXY_BROWSER_AUTO_PROMOTE;
+      else process.env.PROXY_BROWSER_AUTO_PROMOTE = saved;
+    }
+  });
+});

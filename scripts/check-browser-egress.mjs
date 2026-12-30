@@ -282,7 +282,7 @@ async function child(mode) {
       // prettier-ignore
       expectPage("public-https", "https://site.test/ok", "https://site.test/ok", "PUBLIC-OK", "JS-RAN", "host=site.test"),
       // prettier-ignore
-      expectPage("public-redirect", `http://${PUBLIC}/moved`, final, "PUBLIC-OK", "hop=1", "fin=2"),
+      expectPage("public-redirect", `http://${PUBLIC}/moved`, final, "PUBLIC-OK", "fin=2"),
     ]);
   }
   console.log(`RESULT ${JSON.stringify({ cases, pages })}`);

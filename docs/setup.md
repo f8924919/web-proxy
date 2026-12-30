@@ -340,6 +340,7 @@ npm run check:egress
 
 - 同じページを、フィルタを外した**対照**でも開きます。対照で内部に届かなければ、その経路は確かめられていないので失敗にします。
 - Linux と Node 22.18 以上、非特権の user namespace（`unshare -rnm`）、`ip` / `mount` / `openssl` コマンドが要ります。CI では動かしません。
+- 続けて、対象サイトの Cookie と Authorization が第三者に届かないことと、取得した Cookie が正しく保管されることも、自前の起動と CDP 接続の両方で確かめます（`scripts/check-browser-credentials.mjs`）。
 - いつ動かすかは [quality.md](quality.md) にあります。
 
 ---

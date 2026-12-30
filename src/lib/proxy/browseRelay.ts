@@ -6,8 +6,9 @@ import {
   BodyTooLargeError,
   readTextWithLimit,
   maxBufferBytesFromEnv,
+  type ProxyFetchResult,
 } from "@/lib/proxy/fetch";
-import { browserFetch } from "@/lib/proxy/browserFetch";
+import { browserFetch, cookieBelongsToHost } from "@/lib/proxy/browserFetch";
 import {
   autoPromoteEnabledFromEnv,
   shouldPromoteToBrowser,
@@ -53,11 +54,39 @@ function storeRelayCookies(
   responseHeaders: Headers
 ): void {
   if (!session) return;
-  cookieJar.store(
-    session.id,
-    new URL(finalUrl).origin,
-    setCookiesFromHeaders(responseHeaders)
-  );
+  cookieJar.store(session.id, finalUrl, setCookiesFromHeaders(responseHeaders));
+}
+
+// ブラウザティアで取得する。Cookie は属性つきで渡し、サイトが削除したものを jar からも消す。
+// 追加・更新された Cookie の保存は、中継ティアと同じく呼び出し側の storeRelayCookies が行う。
+async function fetchViaBrowser(
+  url: string,
+  fetchOptions: Parameters<typeof proxyFetch>[1],
+  session: SessionRef | undefined
+): Promise<ProxyFetchResult> {
+  const { origin } = new URL(url);
+  const {
+    removedCookies = [],
+    unchangedCookies = [],
+    ...result
+  } = await browserFetch(url, {
+    ...fetchOptions,
+    cookies: session ? cookieJar.cookies(session.id, origin) : [],
+  });
+  if (!session) return result;
+  cookieJar.remove(session.id, origin, removedCookies);
+  // 同じサイトの別の origin（www への転送や https 化）で終わったときは、続く要求がそちらの
+  // jar を使う。変わらなかった Cookie も引き継ぐ。
+  const final = new URL(result.finalUrl);
+  if (final.origin !== origin) {
+    cookieJar.remove(
+      session.id,
+      final.origin,
+      removedCookies.filter((c) => cookieBelongsToHost(c, final.hostname))
+    );
+    cookieJar.storeMissing(session.id, final.href, unchangedCookies);
+  }
+  return result;
 }
 
 // 新規セッションのときだけ __pxy_sid を Set-Cookie する（#151 Phase 1）。
@@ -162,7 +191,11 @@ async function promoteToBrowser(
   html: string;
 } | null> {
   try {
-    const { response, finalUrl } = await browserFetch(href, fetchOptions);
+    const { response, finalUrl } = await fetchViaBrowser(
+      href,
+      fetchOptions,
+      session
+    );
     // Cookie の jar 格納は**巻き戻さない**ので、本文読み取りより前に済ませる。browserFetch
     // 自体は成功しており、取得した Cookie はターゲットが正当に発行したもの（Cookie セッション
     // ウォーミングはブラウザティアの意図した機能）。ここから下で失敗しても保存は残す。
@@ -186,11 +219,12 @@ async function promoteToBrowser(
 async function fetchTarget(
   url: string,
   fetchOptions: Parameters<typeof proxyFetch>[1],
-  useBrowser: boolean
-) {
+  useBrowser: boolean,
+  session: SessionRef | undefined
+): Promise<ProxyFetchResult> {
   if (!useBrowser) return proxyFetch(url, fetchOptions);
   try {
-    return await browserFetch(url, fetchOptions);
+    return await fetchViaBrowser(url, fetchOptions, session);
   } catch (err) {
     // SSRF ブロックは 403 として扱うため伝播させる。
     if (err instanceof SsrfBlockedError) throw err;
@@ -242,7 +276,8 @@ export async function relayBrowse(
       ({ response: res, finalUrl } = await fetchTarget(
         parsed.href,
         fetchOptions,
-        useBrowser
+        useBrowser,
+        session
       ));
     } catch (err) {
       if (err instanceof SsrfBlockedError) {

@@ -346,10 +346,12 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 ### 待機・Cookie 変換（純粋関数）
 
-| 純粋関数                        | 役割                                                                                                                                                                                                            |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolveBrowserWaitConfig(env)` | `PROXY_BROWSER_WAIT_UNTIL` / `PROXY_BROWSER_TIMEOUT_MS` / `PROXY_BROWSER_SETTLE_MS` を検証して `{ waitUntil, timeoutMs, settleMs }` を返す（不正値は既定へフォールバック。`debug-browser.mjs` と同方針、#39）   |
-| `cookieToSetCookie(cookie)`     | Playwright の cookie オブジェクトを `Set-Cookie` 文字列へ変換する。`Domain` は付けず（`cookieJar.store` が origin 別に保持）、`Path` / `Secure` / `HttpOnly` / `SameSite` / 永続 cookie の `Expires` を反映する |
+| 純粋関数                               | 役割                                                                                                                                                                                                                                 |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `resolveBrowserWaitConfig(env)`        | `PROXY_BROWSER_WAIT_UNTIL` / `PROXY_BROWSER_TIMEOUT_MS` / `PROXY_BROWSER_SETTLE_MS` を検証して `{ waitUntil, timeoutMs, settleMs }` を返す（不正値は既定へフォールバック。`debug-browser.mjs` と同方針、#39）                        |
+| `cookieToSetCookie(cookie)`            | Playwright の cookie オブジェクトを `Set-Cookie` 文字列へ変換する。`Domain` はサブドメインにも送る Cookie にだけ付ける。値は UTF-8 のバイト列（1 文字 1 バイトの文字列）にする。そうしないと、非 ASCII の値で `Headers` が例外になる |
+| `cookieBelongsToHost(cookie, host)`    | その Cookie が `host` に送られるものかを、Playwright の `domain`（先頭の `.` の有無）で判定する                                                                                                                                      |
+| `diffCookies(before, after, finalUrl)` | 登録直後と取得後の Cookie を比べ、jar へ戻す追加・更新と、変わらなかったもの、削除を返す。同じ Cookie かどうかは、ブラウザと同じく名前・`Domain`・`Path`・区画（`Partitioned`）で決める                                              |
 
 ### CSSOM スタイルの実体化（DOM 操作関数・#120）
 
@@ -418,11 +420,15 @@ egress IP が支配的なため、最小実装に留める（突破は保証し�
   - **接続**: 自前 Chromium の通信は[出口フィルタ](#srclibproxyegressfilterts)が止める。主となる防御はこれ。
   - **要求**: `installSsrfGuard` の `context.route` 傍受。Playwright は転送の 2 ホップ目以降でハンドラを呼ばず、WebSocket と先読みでも呼ばないため、これだけでは足りない。CDP 接続のためと、多層防御として残す。`route.fetch({ maxRedirects: 0 })` で受けた転送を `route.fulfill` で返しても、Chromium がその転送を追い、ハンドラは呼ばれない。
   - **本文**: `recordNavigations` がメインフレームの遷移を記録し、`assertNavigationsAllowed` が `page.content()` の**後**に検査する。前に置くと、JS や meta refresh による遷移を取りこぼす。`page.content()` は遷移と重なると例外になるので、例外のときも検査し、遮断なら `SsrfBlockedError` を優先する（そのままでは中継ティアへフォールバックし、403 にならない）。自前 Chromium では接続は既に止まっており、403 として返すための判定にあたる。
-- **コンテキスト**: 既定 UA（`PROXY_USER_AGENT` で上書き可、`fetch.ts` の `DEFAULT_USER_AGENT`）と `options.headers`（`Cookie` / `Authorization` 等）を `extraHTTPHeaders` として適用し、リクエストごとに新規 context を作って分離する。
+- **コンテキスト**: 既定 UA（`PROXY_USER_AGENT` で上書き可、`fetch.ts` の `DEFAULT_USER_AGENT`）を適用し、リクエストごとに新規 context を作って分離する。
+- **認証情報**（[機能仕様 §ブラウザティアでの Cookie / Authorization](../spec/features/proxy.md#ブラウザティアでの-cookie--authorization)）: `extraHTTPHeaders` は使わない。context のすべての要求に付くため第三者にも届き、一方で Chromium は最初のページ読み込みからその `Cookie` を落とす。
+  - **Cookie**（`installCookies`）: `options.cookies`（jar の属性つきの Cookie）を CDP の `Network.setCookies` で登録する。`context.addCookies` は `Partitioned` を「第三者の枠の中」の Cookie としてしか登録できず、対象に送られない。1 件でも不正だと全件が拒まれるので、失敗したら 1 件ずつやり直す。属性をそろえるのは、サイトの更新が別の Cookie として並び、古い値も送られ続けるのを防ぐため。`HttpOnly` を一律に付けると、JS が書き直す確認用の Cookie を更新できず、確認ページを通れなくなる。
+  - 公開サフィックスの `Domain` を渡すと、Chromium は拒まずに、そのサフィックス自身のホストの Cookie にする。別のサイトへ届くので、登録後に対象のホストのものでなければ消す。
+  - **Authorization**（`attachAuthorization`）: 専用の CDP セッションの `Fetch.enable` で、対象 origin の要求だけを止めて付ける。止めるのは転送のホップごとで、付けたヘッダーは次のホップへ引き継がれない。`route.continue({ headers })` は、Playwright が転送先にも同じヘッダーを付け直すため使えない。
 - **取得**: `page.goto`（`resolveBrowserWaitConfig` の待機）→ settle 待ち → `inlineCssomStyles` 実体化 → **DOM サイズ概算（`measureDomByteLength`）で上限超過なら打ち切り（#144）** → `page.content()`（本文）/ `page.url()`（finalUrl）。失敗時もベストエフォートで収集して返すが、`page.url()` が http(s) でない（何も読み込めていない）ときは例外にして、中継ティアへのフォールバックに任せる。
-- **Cookie ウォーミング**: `context.cookies()` を `cookieToSetCookie` で `Set-Cookie` 化し、`text/html` の `Response` ヘッダーへ載せる。以降は `relayBrowse` がこれを `cookieJar.store(...)` で jar へ取り込む（ブラウザへは返さない）。
+- **Cookie ウォーミング**: `diffCookies` の更新分を `cookieToSetCookie` で `Set-Cookie` 化し、`text/html` の `Response` ヘッダーへ載せる。以降は `relayBrowse` がこれを `cookieJar.store(...)` で jar へ取り込む（ブラウザへは返さない）。削除分は `removedCookies`、変わらなかったものは `unchangedCookies` で返し、`relayBrowse` の `fetchViaBrowser` が反映する。後者は、対象と別の origin で終わったときだけ、その jar にない名前を足すのに使う。削除を `Set-Cookie` で表さないのは、別のサイトで終わったときに保存先の origin が対象と異なるため。
 - **ライフサイクル**: ブラウザはプロセス内で再利用し、context はリクエストごとに作って確実に close する。同時実行数を上限（`PROXY_BROWSER_MAX_CONCURRENCY`、既定 2）で絞る。
-- **テスト**: 純粋関数（上記）を単体テスト対象とする。SSRF に関わる配線（フィルタつきの起動、起動失敗時のやり直し、`installSsrfGuard` の判定、遷移先の検査）は、`playwright` を差し替えて確かめる（`tests/lib/proxy/ssrfTarget.test.ts`・[テスト方針](../testing/policy.md) §1.3）。それ以外のブラウザ I/O はテスト対象外。
+- **テスト**: 純粋関数（上記）を単体テスト対象とする。SSRF に関わる配線（フィルタつきの起動、起動失敗時のやり直し、`installSsrfGuard` の判定、遷移先の検査）は、`playwright` を差し替えて確かめる（`tests/lib/proxy/ssrfTarget.test.ts`・[テスト方針](../testing/policy.md) §1.3）。認証情報の渡し方も同じ方法で確かめる（`tests/lib/proxy/browserFetch.wiring.test.ts`）。第三者に届かないことと、jar との往復は、`npm run check:egress` が実際の Chromium で確かめる。それ以外のブラウザ I/O はテスト対象外。
 - **既知の制約（#123）**: 配信する `page.content()` は hydration 後の DOM のため、クライアントの再 hydration で React の hydration エラー（`#418` 等）が console に多発する。実害なし（コンソールノイズ）と切り分け済みで、低減策は体験を壊すリスクから意図的に見送る。詳細は[機能仕様 §既知の制約: クライアント再 hydration](../spec/features/proxy.md#既知の制約-クライアント再-hydration123)。
 
 ---
@@ -887,11 +893,17 @@ SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエス
 ### データ構造
 
 ```ts
-// Map<sessionId, { origins: Map<origin, Map<cookieName, JarCookie>>, lastAccess }>
-interface JarCookie {
+// Map<sessionId, { origins: Map<origin, Map<cookieName, StoredCookie>>, lastAccess }>
+interface StoredCookie {
+  name: string;
   value: string;
-  expiresAt: number | null;
-} // null = セッション cookie
+  expiresAt: number | null; // null = セッション cookie
+  // 以下はブラウザティアが同じ Cookie として登録し直すための属性。中継ティアは見ない。
+  httpOnly: boolean;
+  partitioned: boolean;
+  domain: string | null; // null = 発行したホストだけ
+  path: string;
+}
 ```
 
 ### セッション識別（純粋関数 + 生成）
@@ -900,18 +912,22 @@ interface JarCookie {
 - **`newSessionId(): string`**: `crypto.randomUUID()` で不透明なセッション ID を生成する。
 - **`buildSessionCookie(sessionId, basePath): string`**: `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる純粋関数（`buildAuthCookie` に倣い `Secure` は付けない＝TLS 終端構成）。
 - **`resolveSession(cookieHeader): { id, isNew }`**: 受信 `Cookie` から `__pxy_sid` を読む（`auth.ts` の `parseCookieValue` を再利用）。あれば `{ id, isNew: false }`、無ければ新規 `{ id: newSessionId(), isNew: true }`。`isNew` の場合のみ呼び出し側がレスポンスへ `buildSessionCookie` を `Set-Cookie` する。
-- **`parseSetCookie(setCookie, now): { name, value, expiresAt, deleted } | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Domain` は無視、`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
+- **`parseSetCookie(setCookie, now): ParsedSetCookie | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
 
 ### `CookieJar`（シングルトン `cookieJar`）
 
-- **`store(sessionId, origin, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`deleted` は除去・それ以外は upsert する。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。
+- **`store(sessionId, url, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`url` の origin の下で、`deleted` は除去・それ以外は upsert する。`Domain` が発行元のホストと合わない、またはホストが IP なら、発行したホストだけの Cookie とする。`Path` がなければ `url` から既定の Path を決める（RFC 6265 §5.1.4）。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。
 - **`cookieHeader(sessionId, origin, now?): string`**: 当該セッション × origin の未失効エントリを `name=value; …` で連結して返す（無ければ空文字）。
+- **`storeMissing(sessionId, url, setCookies, now?)`**: `store` と同じだが、既に保持している名前は上書きしない。
+- **`cookies(sessionId, origin, now?): StoredCookie[]`**: 同じエントリを属性つきで返す（ブラウザティア用）。
+- **`remove(sessionId, origin, cookies)`**: ブラウザティアの中でサイトが削除した Cookie を取り除く。値が変わっているもの（取得中に別の応答が更新したもの）は残す。
 - **GC**: 最終アクセスから `SESSION_TTL_MS` を過ぎたセッション・期限切れエントリを回収する。セッション総数の上限も設け、超過時は最古から退避する（`rateLimit.ts` の `evictExpired` と同方針）。スループット影響を避けるため `store` 呼び出し時に間引いて実行する。
 
 ### 呼び出し経路
 
 - 往路: `relayAsset` / `browse` 系 route が `resolveSession(req)` → `cookieJar.cookieHeader(id, targetOrigin)` で `jarCookie` を得て、`forwardableRequestHeaders` / `relayRequestHeaders` の第 3 引数へ渡す。
-- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, new URL(finalUrl).origin, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH))` を付ける。
+- 往路（ブラウザティア）: `relayBrowse` の `fetchViaBrowser` が、`browserFetch` を呼ぶ直前に `cookieJar.cookies(id, targetOrigin)` を読んで渡す。自動昇格では、直前の中継ティアの応答で得た Cookie も含まれる。
+- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, finalUrl, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH))` を付ける。
 
 ---
 

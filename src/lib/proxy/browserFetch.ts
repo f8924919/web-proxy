@@ -4,7 +4,8 @@
 // あわせてブラウザが取得した Cookie を Set-Cookie 化して返す（セッションウォーミング）。
 // 仕様: docs/spec/features/proxy.md §ブラウザバック中継（browser-backed fetch）
 // 対応 Issue: #69
-import type { Browser, BrowserContext, Page } from "playwright";
+import type { Browser, BrowserContext, CDPSession, Page } from "playwright";
+import { domainMatches, type StoredCookie } from "./cookieJar";
 import { startEgressFilter } from "./egressFilter";
 import {
   assertSsrfAllowed,
@@ -12,6 +13,7 @@ import {
   BodyTooLargeError,
   SsrfBlockedError,
   maxBufferBytesFromEnv,
+  sameOrigin,
   type ProxyFetchResult,
   type ProxyRequestOptions,
 } from "./fetch";
@@ -174,27 +176,80 @@ export function resolveBrowserWaitConfig(
 export interface BrowserCookie {
   name: string;
   value: string;
+  /** 先頭が "." ならサブドメインにも送られる Cookie、それ以外はそのホストだけの Cookie。 */
+  domain?: string;
   path?: string;
   secure?: boolean;
   httpOnly?: boolean;
   sameSite?: "Strict" | "Lax" | "None";
   /** unix 秒。-1 はセッション cookie（Expires を付けない）。 */
   expires?: number;
+  partitionKey?: string;
 }
 
-// Playwright の cookie を Set-Cookie 文字列へ変換する。Domain は付けない
-// （呼び出し側の cookieJar.store が origin 別に保持する・#151 Phase 1）。Path / Secure /
-// HttpOnly / SameSite と、永続 cookie の Expires を反映する。
+// HTTP ヘッダーの Cookie は、1 文字が 1 バイトの文字列として扱われる。ブラウザの Cookie は
+// UTF-8 を解いた文字列なので、受け渡しのときに変換する。
+const fromHeaderBytes = (s: string) =>
+  Buffer.from(s, "latin1").toString("utf8");
+const toHeaderBytes = (s: string) => Buffer.from(s, "utf8").toString("latin1");
+
+// Playwright の cookie を、cookieJar へ渡す Set-Cookie 文字列へ変換する。
 export function cookieToSetCookie(cookie: BrowserCookie): string {
-  const parts = [`${cookie.name}=${cookie.value}`];
+  const parts = [toHeaderBytes(`${cookie.name}=${cookie.value}`)];
   parts.push(`Path=${cookie.path ?? "/"}`);
+  if (cookie.domain?.startsWith(".")) {
+    parts.push(`Domain=${cookie.domain.slice(1)}`);
+  }
   if (typeof cookie.expires === "number" && cookie.expires > 0) {
     parts.push(`Expires=${new Date(cookie.expires * 1000).toUTCString()}`);
   }
   if (cookie.secure) parts.push("Secure");
   if (cookie.httpOnly) parts.push("HttpOnly");
   if (cookie.sameSite) parts.push(`SameSite=${cookie.sameSite}`);
+  if (cookie.partitionKey) parts.push("Partitioned");
   return parts.join("; ");
+}
+
+// その Cookie が host に送られるものか（Path は見ない）。
+export function cookieBelongsToHost(
+  cookie: Pick<BrowserCookie, "domain">,
+  host: string
+): boolean {
+  const { domain = "" } = cookie;
+  return domain.startsWith(".")
+    ? domainMatches(host, domain.slice(1))
+    : host === domain;
+}
+
+// 登録した直後（before）と取得後（after）のブラウザの Cookie を比べ、cookieJar へ反映する
+// ものを分ける純粋関数。updated と unchanged は、最終ページのホストに送られるものに限る。
+// 変わっていないものを分けるのは、取得中に別の応答が更新した値を、古い値で上書きしないため。
+export function diffCookies(
+  before: BrowserCookie[],
+  after: BrowserCookie[],
+  finalUrl: string
+): Record<"updated" | "unchanged" | "removed", BrowserCookie[]> {
+  // ブラウザが同じ Cookie とみなす単位。
+  const keyOf = (c: BrowserCookie) =>
+    JSON.stringify([c.name, c.domain, c.path, c.partitionKey]);
+  const stateOf = (c: BrowserCookie) =>
+    JSON.stringify([c.value, c.expires, c.httpOnly]);
+  const old = new Map(before.map((c) => [keyOf(c), stateOf(c)]));
+  const remaining = new Set(after.map(keyOf));
+  const { hostname, protocol } = new URL(finalUrl);
+  const storable = after.filter(
+    (c) =>
+      // 第三者の Cookie を、最終ページのものとして保存しない（#256）。
+      cookieBelongsToHost(c, hostname) &&
+      // Secure の Cookie を、平文で送る origin のものとして保存しない。
+      !(c.secure && protocol === "http:")
+  );
+  const isUnchanged = (c: BrowserCookie) => old.get(keyOf(c)) === stateOf(c);
+  return {
+    updated: storable.filter((c) => !isUnchanged(c)),
+    unchanged: storable.filter(isUnchanged),
+    removed: before.filter((c) => !remaining.has(keyOf(c))),
+  };
 }
 
 // page.content() は DOM のテキストノードのみをシリアライズし、CSSOM（insertRule）で注入された
@@ -395,12 +450,99 @@ async function assertNavigationsAllowed(urls: string[]): Promise<void> {
   if (error) throw error;
 }
 
+// 保持中の Cookie を、対象サイトの Cookie としてブラウザに登録し、登録できたものを返す。
+// ヘッダー（extraHTTPHeaders）で付けると、第三者への要求にも付いてしまう。
+async function installCookies(
+  cdp: CDPSession,
+  context: BrowserContext,
+  url: string,
+  cookies: StoredCookie[]
+): Promise<BrowserCookie[]> {
+  const { hostname, origin, protocol } = new URL(url);
+  const params = cookies.map((c) => ({
+    name: fromHeaderBytes(c.name),
+    value: fromHeaderBytes(c.value),
+    // Path や Partitioned まで同じにしないと、サイトが更新したときに古い値と並んで残る。
+    domain: c.domain ? `.${c.domain}` : hostname,
+    path: c.path,
+    secure: protocol === "https:",
+    httpOnly: c.httpOnly,
+    sameSite: "Lax" as const,
+    ...(c.expiresAt === null ? {} : { expires: c.expiresAt / 1000 }),
+    // Playwright の addCookies は、第三者の枠の中の Cookie としてしか登録できない。
+    ...(c.partitioned
+      ? { partitionKey: { topLevelSite: origin, hasCrossSiteAncestor: false } }
+      : {}),
+  }));
+  // UTF-8 でない値は、同じバイト列では送れないので登録しない。
+  const valid = params.filter((p) => !`${p.name}${p.value}`.includes("\uFFFD"));
+  const register = (list: typeof params) =>
+    cdp.send("Network.setCookies", { cookies: list });
+  await register(valid).catch(async () => {
+    // 不正なものが 1 件でもあると全件が拒まれるので、1 件ずつ登録し直す。
+    for (const param of valid) await register([param]).catch(() => {});
+  });
+  // Domain が公開サフィックス（github.io など）だと、そのホスト自身の Cookie として登録される。
+  // 通常のブラウザは受け取らない Cookie なので、取り除く。
+  for (const { name, domain } of await context.cookies()) {
+    if (!cookieBelongsToHost({ domain }, hostname)) {
+      await context.clearCookies({ name, domain });
+    }
+  }
+  return context.cookies();
+}
+
+// Authorization を、対象と同じ origin への要求にだけ付ける。付けるのはメインフレームの要求で、
+// ページが別の origin へ移ろうとした後は付けない（中継ティアの転送と同じ扱い）。
+// Playwright の route.continue で付けると、転送先の別の origin にも付いたままになる。
+async function attachAuthorization(
+  cdp: CDPSession,
+  url: string,
+  authorization: string,
+  navigations: string[]
+): Promise<void> {
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  cdp.on("Fetch.requestPaused", ({ requestId, request, frameId }) => {
+    const attach =
+      frameId === frameTree.frame.id &&
+      sameOrigin(request.url, url) &&
+      navigations.every((navigation) => sameOrigin(navigation, url)) &&
+      // ページが自分で付けたものは変えない。
+      !Object.keys(request.headers).some((h) => /^authorization$/i.test(h));
+    const headers = Object.entries({ ...request.headers, authorization });
+    cdp
+      .send("Fetch.continueRequest", {
+        requestId,
+        ...(attach
+          ? { headers: headers.map(([name, value]) => ({ name, value })) }
+          : {}),
+      })
+      // ページが閉じた後など、続ける相手がいない場合。
+      .catch(() => {});
+  });
+  await cdp.send("Fetch.enable", {
+    patterns: [{ urlPattern: `${new URL(url).origin}/*` }],
+  });
+}
+
+export interface BrowserFetchOptions extends ProxyRequestOptions {
+  /** 対象の origin について保持中の Cookie。headers の Cookie は使わない。 */
+  cookies?: StoredCookie[];
+}
+
+export interface BrowserFetchResult extends ProxyFetchResult {
+  /** options.cookies のうち、サイトが削除したもの。domain の形式は BrowserCookie と同じ。 */
+  removedCookies?: Pick<BrowserCookie, "name" | "value" | "domain">[];
+  /** options.cookies のうち、変わらずに最終ページのホストへ送られるもの（Set-Cookie 形式）。 */
+  unchangedCookies?: string[];
+}
+
 // ブラウザバック中継本体。proxyFetch と同じ {response, finalUrl} を返す。
 // 失敗時は呼び出し側（relayBrowse 経由の fetchTarget）が proxyFetch へフォールバックする。
 export async function browserFetch(
   url: string,
-  options?: ProxyRequestOptions
-): Promise<ProxyFetchResult> {
+  options: BrowserFetchOptions = {}
+): Promise<BrowserFetchResult> {
   // 初回ナビゲーション URL の SSRF チェック（中継ティアと同等）。ブロックは伝播させる。
   await assertSsrfAllowed(url);
 
@@ -409,20 +551,26 @@ export async function browserFetch(
   try {
     const browser = await getBrowser();
     const userAgent = process.env.PROXY_USER_AGENT || DEFAULT_USER_AGENT;
-    context = await browser.newContext({
-      userAgent,
-      // 受信リクエストの Cookie / Authorization 等を初回ナビゲーションへ引き継ぐ。
-      extraHTTPHeaders: options?.headers ?? {},
-    });
+    context = await browser.newContext({ userAgent });
     // ヘッドレス検出回避の最小対策（#73）。launch / CDP の両バックエンドに適用する。
     await context.addInitScript(STEALTH_INIT_SCRIPT);
     await installSsrfGuard(context);
 
     const page = await context.newPage();
     const navigations = recordNavigations(page);
-    let result: ProxyFetchResult;
+    const { cookies = [] } = options;
+    const authorization = new Headers(options.headers).get("authorization");
+    let installed: BrowserCookie[] = [];
+    if (cookies.length > 0 || authorization) {
+      const cdp = await context.newCDPSession(page);
+      installed = await installCookies(cdp, context, url, cookies);
+      if (authorization) {
+        await attachAuthorization(cdp, url, authorization, navigations);
+      }
+    }
+    let result: BrowserFetchResult;
     try {
-      result = await capturePage(page, context, url);
+      result = await capturePage(page, context, url, installed);
     } catch (err) {
       // 遷移と重なると本文の取得が例外になる。遮断が理由なら、そちらを伝える。
       await assertNavigationsAllowed([...navigations, page.url()]).catch(
@@ -445,12 +593,13 @@ export async function browserFetch(
   }
 }
 
-// ページを開き、描画済みの DOM と Cookie を取り出す。
+// ページを開き、描画済みの DOM と、installed から変わった Cookie を取り出す。
 async function capturePage(
   page: Page,
   context: BrowserContext,
-  url: string
-): Promise<ProxyFetchResult> {
+  url: string,
+  installed: BrowserCookie[]
+): Promise<BrowserFetchResult> {
   const { waitUntil, timeoutMs, settleMs } = resolveBrowserWaitConfig();
 
   let status = 200;
@@ -490,15 +639,22 @@ async function capturePage(
 
   const html = await page.content();
 
-  // ブラウザの cookie jar を Set-Cookie 化して返す（呼び出し側が cookieJar へ取り込む・#151 Phase 1）。
+  // 変わった Cookie を Set-Cookie 化して返す（呼び出し側が cookieJar へ取り込む・#151 Phase 1）。
+  const cookies = diffCookies(installed, await context.cookies(), finalUrl);
   const headers = new Headers();
   headers.set("Content-Type", "text/html; charset=utf-8");
-  for (const c of await context.cookies()) {
+  for (const c of cookies.updated) {
     headers.append("Set-Cookie", cookieToSetCookie(c));
   }
 
   return {
     response: new Response(html, { status, headers }),
     finalUrl,
+    removedCookies: cookies.removed.map(({ name, value, domain }) => ({
+      name: toHeaderBytes(name),
+      value: toHeaderBytes(value),
+      domain,
+    })),
+    unchangedCookies: cookies.unchanged.map(cookieToSetCookie),
   };
 }
