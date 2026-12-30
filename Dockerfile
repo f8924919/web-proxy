@@ -1,9 +1,10 @@
 # 本番ブラウザ実行基盤（#71）: 自前 Chromium 同梱イメージ。
 # Playwright 公式イメージは Chromium 本体と OS 依存を同梱する。
-# タグは package.json の playwright バージョンと一致させること（ここでは v1.61.0）。
+# タグは package-lock.json が解決する playwright の版と一致させること。ずれると Chromium の
+# リビジョンが合わず、ブラウザティアが黙って使われない（tests/dockerfile.test.ts が検査する・#372）。
 # 外部ブラウザサービス（PROXY_BROWSER_CDP_URL）利用時は Chromium 不要なため、
 # より軽量な Node イメージへ差し替えてもよい（docs/setup.md §9 参照）。
-FROM mcr.microsoft.com/playwright:v1.61.0-noble AS base
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS base
 WORKDIR /app
 
 # 依存インストール（lockfile 厳密・再現性のため npm ci）
