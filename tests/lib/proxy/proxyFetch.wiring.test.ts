@@ -59,10 +59,10 @@ describe("proxyFetch の dispatcher 配線（IP ピン留め）", () => {
   test("invokes_connect_lookup_hook_and_blocks_loopback", async () => {
     // 事前検査は 203.0.113.1（モック）で通過するが、connect.lookup は実 DNS で
     // localhost を 127.0.0.1 / ::1 に解決するため、接続前にピン留め検査で遮断される。
-    // ポートは fetch のブロック対象外（"bad port" 以外）であればよく、待受は不要。
+    // 接続前に遮断されるので、待受は不要。
     expect.assertions(3);
     try {
-      await proxyFetch("http://localhost:8181/");
+      await proxyFetch("http://localhost/");
     } catch (err) {
       const chain = flattenCauses(err);
       // connect.lookup フックが実際に呼ばれた証拠。dispatcher が受理されていなければ

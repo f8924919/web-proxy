@@ -13,6 +13,7 @@
 
 import {
   SsrfBlockedError,
+  TargetNotAllowedError,
   FetchTimeoutError,
   BodyTooLargeError,
 } from "@/lib/proxy/fetch";
@@ -66,6 +67,7 @@ beforeEach(() => {
 describe("relayBrowse のステータス写像（中継ティア）", () => {
   test.each([
     ["SsrfBlockedError → 403", () => new SsrfBlockedError("127.0.0.1"), 403],
+    ["TargetNotAllowedError → 403", () => new TargetNotAllowedError("x"), 403],
     ["FetchTimeoutError → 502", () => new FetchTimeoutError(), 502],
     ["BodyTooLargeError → 413", () => new BodyTooLargeError(), 413],
     ["未知の例外 → 502", () => new Error("something unexpected"), 502],
@@ -87,6 +89,11 @@ describe("relayBrowse のステータス写像（ブラウザティア・#69 / #
     [
       "SsrfBlockedError はフォールバックせず 403",
       () => new SsrfBlockedError("::1"),
+      403,
+    ],
+    [
+      "TargetNotAllowedError はフォールバックせず 403",
+      () => new TargetNotAllowedError("x"),
       403,
     ],
     [

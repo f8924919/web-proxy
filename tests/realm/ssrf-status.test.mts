@@ -34,8 +34,8 @@ test("connect.lookup 由来の SSRF 遮断が instanceof を保ったまま伝�
 
   // 事前検査はスタブの 203.0.113.1（ブロックリスト外）で通過し、connect.lookup は
   // 実 DNS で localhost を 127.0.0.1 / ::1 に解決するため接続前に遮断される。
-  // ポートは fetch の "bad port" 以外であればよく、待受は不要。外部へは出ない。
-  const err = await proxyFetch("http://localhost:8181/").then(
+  // 待受は不要。外部へは出ない。
+  const err = await proxyFetch("http://localhost/").then(
     () => null,
     (e: unknown) => e
   );

@@ -398,7 +398,7 @@ function releaseSlot(): void {
 }
 
 // ブラウザの要求に SSRF チェックを適用する route ハンドラを仕込む。
-// 解決後 IP がブロック対象なら中断する（http(s) のみ対象、それ以外は素通し）。
+// 許可していないポートか、解決後 IP がブロック対象なら中断する（http(s) のみ対象、それ以外は素通し）。
 // 転送先のホップ・WebSocket・先読みではハンドラが呼ばれない。自前 Chromium でそれらを止めるのは
 // 出口フィルタで、これは CDP 接続のための検査と、多層防御として残す。
 async function installSsrfGuard(context: BrowserContext): Promise<void> {
