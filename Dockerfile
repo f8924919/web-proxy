@@ -4,7 +4,7 @@
 # リビジョンが合わず、ブラウザティアが黙って使われない（tests/dockerfile.test.ts が検査する・#372）。
 # 外部ブラウザサービス（PROXY_BROWSER_CDP_URL）利用時は Chromium 不要なため、
 # より軽量な Node イメージへ差し替えてもよい（docs/setup.md §9 参照）。
-FROM mcr.microsoft.com/playwright:v1.65.2-noble AS base
+FROM mcr.microsoft.com/playwright:v1.66.1-noble AS base
 WORKDIR /app
 
 # 依存インストール（lockfile 厳密・再現性のため npm ci）

@@ -20,7 +20,7 @@
   "dependencies": {
     "next": "^16.5.3",
     "node-html-parser": "^9.0.23",
-    "playwright": "^1.65.2",
+    "playwright": "^1.66.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.1",
     "undici": "^7.30.5"
