@@ -47,6 +47,7 @@ npm run dev      # http://localhost:3000
 | `npm test`              | Jest テスト（`test:watch` で監視）                 |
 | `npm run test:realm`    | 単一 realm の smoke（`node --test`・Node 22 以上） |
 | `npm run debug:browser` | ヘッドレスブラウザでの描画デバッグ（方式B）        |
+| `npm run check:egress`  | ブラウザティアの検査（Linux・手元用）              |
 
 ## 環境変数
 
@@ -56,7 +57,7 @@ npm run dev      # http://localhost:3000
 | ------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `NEXT_PUBLIC_BASE_PATH`         | （空）    | リバースプロキシのパスプレフィックス（例 `/proxy/3000`）。**ビルド時に確定**                                                                                                        |
 | `PROXY_USER_AGENT`              | Chrome UA | ターゲットへ送る既定 User-Agent の上書き                                                                                                                                            |
-| `PROXY_ALLOWED_PORTS`           | （空）    | 中継先に許可する追加ポート（カンマ区切り）。既定 80 / 443 に追加。許可外は 403                                                                                                      |
+| `PROXY_ALLOWED_PORTS`           | （空）    | 中継先に許可する追加ポート（カンマ区切り）。既定 80 / 443 に追加。許可外は 403。転送先にも掛かる                                                                                    |
 | `PROXY_AUTH_TOKEN`              | （空）    | 設定すると全中継経路（`/browse`・`/api/proxy`）で共有トークン認証を要求（#148）。未設定・空白のみは無効（オープン）。TLS 終端の背後での利用が前提（[docs/setup.md](docs/setup.md)） |
 | `PROXY_MAX_CONCURRENT`          | `512`     | グローバル同時処理数の上限（超過は 503）                                                                                                                                            |
 | `PROXY_MAX_CONCURRENT_PER_IP`   | `64`      | IP 単位の同時処理数の上限（超過は 429）                                                                                                                                             |

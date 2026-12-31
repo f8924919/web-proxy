@@ -2,11 +2,22 @@ import dns from "dns/promises";
 import { lookup as dnsLookup } from "node:dns";
 import net from "node:net";
 import { Agent } from "undici";
+import { allowedPortsFromEnv, isAllowedTarget } from "./targetPolicy";
 
 export class SsrfBlockedError extends Error {
   constructor(ip: string) {
     super(`Blocked SSRF target: ${ip}`);
     this.name = "SsrfBlockedError";
+  }
+}
+
+// 転送先や、ページ内の要求の宛先が、許可していないスキームかポートだった（#133）。
+// SSRF の遮断と同じく、403 を返し、別のティアで取り直さない。
+export class TargetNotAllowedError extends SsrfBlockedError {
+  constructor(target: string) {
+    super(target);
+    this.message = `Scheme or port not allowed: ${target}`;
+    this.name = "TargetNotAllowedError";
   }
 }
 
@@ -182,27 +193,59 @@ function isBlockedV4(ip: string): boolean {
   return PRIVATE_RANGES_V4.some(([lo, hi]) => n >= lo && n <= hi);
 }
 
-// IPv6 のブロック判定（#130）。IPv4-mapped（::ffff:a.b.c.d / ::ffff:hi:lo）は対応する
-// IPv4 として委譲する。ループバック `::1`・未指定 `::`・ULA `fc00::/7`・リンクローカル
-// `fe80::/10` を遮断する。入力は net.isIP===6 を満たす正規化済み文字列を想定。
-function isBlockedV6(ip: string): boolean {
-  const n = ip.toLowerCase();
+// IPv6 の文字列を 16bit の値 8 個に展開する。省略（::）・ドット表記の IPv4・大文字・
+// ゾーン ID（%eth0）を吸収する。入力は net.isIP===6 を満たす文字列を想定し、8 個に
+// ならなければ null。
+function expandV6(ip: string): number[] | null {
+  const bare = ip
+    .split("%")[0]
+    .replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_, a, b, c, d) =>
+      [(+a << 8) | +b, (+c << 8) | +d].map((n) => n.toString(16)).join(":")
+    );
+  const [head, tail] = bare
+    .split("::")
+    .map((part) => (part ? part.split(":").map((h) => parseInt(h, 16)) : []));
+  const groups = tail
+    ? [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail]
+    : head;
+  return groups.length === 8 ? groups : null;
+}
 
-  // IPv4-mapped（ドット記法）: ::ffff:127.0.0.1
-  const dotted = n.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (dotted) return isBlockedV4(dotted[1]);
-  // IPv4-mapped（16進記法）: ::ffff:7f00:1
-  const hex = n.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hex) {
-    const hi = parseInt(hex[1], 16);
-    const lo = parseInt(hex[2], 16);
-    const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-    return isBlockedV4(v4);
+// 上位・下位 16bit の値で表した IPv4 がブロック対象か。
+function isBlockedV4Groups(hi: number, lo: number): boolean {
+  return isBlockedV4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+}
+
+// IPv6 のブロック判定（#130 / #374）。IPv4 を埋め込む形は中の IPv4 で判定し、それ以外は
+// 公開ユニキャスト 2000::/3 だけを許す。ループバック・ULA・リンクローカルなどを個別に
+// 並べず、範囲の外をまとめて遮断することで、列挙の漏れが許可にならないようにする。
+// 実装意図: docs/arch/proxy.md §SSRF チェック
+function isBlockedV6(ip: string): boolean {
+  const g = expandV6(ip);
+  if (!g) return true; // 展開不能は安全側で遮断
+  const prefix = (...groups: number[]) => groups.every((v, i) => g[i] === v);
+
+  if (
+    prefix(0, 0, 0, 0, 0, 0) || // IPv4-compatible ::/96（:: と ::1 を含む）
+    prefix(0, 0, 0, 0, 0, 0xffff) || // IPv4-mapped ::ffff:0:0/96
+    prefix(0, 0, 0, 0, 0xffff, 0) || // IPv4-translated ::ffff:0:0:0/96
+    prefix(0x64, 0xff9b, 0, 0, 0, 0) // NAT64 64:ff9b::/96
+  ) {
+    return isBlockedV4Groups(g[6], g[7]);
   }
 
-  if (n === "::1" || n === "::") return true; // ループバック / 未指定
-  if (n.startsWith("fc") || n.startsWith("fd")) return true; // ULA fc00::/7
-  if (/^fe[89ab]/.test(n)) return true; // リンクローカル fe80::/10（fe80–febf）
+  if (g[0] >> 13 !== 1) return true; // 2000::/3 の外
+
+  if (prefix(0x2002)) return isBlockedV4Groups(g[1], g[2]); // 6to4 2002::/16
+  if (prefix(0x2001, 0)) {
+    // Teredo 2001::/32: サーバーの IPv4 と、全ビットを反転したクライアントの IPv4
+    return (
+      isBlockedV4Groups(g[2], g[3]) ||
+      isBlockedV4Groups(g[6] ^ 0xffff, g[7] ^ 0xffff)
+    );
+  }
+  if (prefix(0x2001, 0xdb8)) return true; // 文書用 2001:db8::/32
+  if (prefix(0x3fff) && g[1] >> 12 === 0) return true; // 文書用 3fff::/20
   return false;
 }
 
@@ -382,13 +425,14 @@ export function nextRedirectMethod(
     : { method: "GET", sendBody: false };
 }
 
-// URL を DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を throw する。
-// 初回・リダイレクト追従先の双方から呼ぶ（#26）。browserFetch のサブリクエスト
-// 傍受からも再利用するため公開する（#69）。解決しうる全アドレス（A / AAAA）を
-// 検査し、1 つでもブロック対象なら遮断する（#130）。
-export async function assertSsrfAllowed(url: string): Promise<void> {
-  const parsed = new URL(url);
-  const addresses = await dns.lookup(parsed.hostname, {
+// ホスト名（または IP の文字列）を解決し、検査済みの全アドレスを返す。1 つでもブロック対象が
+// あれば SsrfBlockedError を throw する（#130）。返したアドレスへそのまま接続すれば、検査した IP と
+// 接続する IP が一致する（egressFilter.ts が使う）。
+export async function resolveSsrfAllowed(
+  hostname: string
+): Promise<{ address: string; family: number }[]> {
+  // URL.hostname は IPv6 を角括弧付き（[::1]）で返し、そのままでは名前解決が失敗する（#374）。
+  const addresses = await dns.lookup(hostname.replace(/^\[(.*)\]$/, "$1"), {
     all: true,
     verbatim: true,
   });
@@ -396,6 +440,21 @@ export async function assertSsrfAllowed(url: string): Promise<void> {
   if (blocked) {
     throw new SsrfBlockedError(blocked);
   }
+  return addresses;
+}
+
+// URL のスキームとポートを確かめてから DNS 解決し、SSRF ブロック対象なら SsrfBlockedError を
+// throw する。スキームとポートは入口でも検査するが、転送先とブラウザの要求はここでしか見ない。
+// 初回・リダイレクト追従先の双方から呼ぶ（#26）。browserFetch の要求の傍受と、遷移先の
+// 再検査からも再利用するため公開する（#69）。
+// IP を直接書いた URL では、接続時に connect.lookup フックが呼ばれない（Node の net が
+// 名前解決を省く）。中継ティアでその宛先を守るのは、この検査だけになる（#374）。
+export async function assertSsrfAllowed(url: string): Promise<void> {
+  const target = new URL(url);
+  if (!isAllowedTarget(target, allowedPortsFromEnv())) {
+    throw new TargetNotAllowedError(`${target.protocol}//${target.host}`);
+  }
+  await resolveSsrfAllowed(target.hostname);
 }
 
 // connect.lookup の判定中心部（純粋関数・#129）。接続時に解決されたアドレス配列と、
@@ -496,7 +555,7 @@ export async function proxyFetch(
   let duplex = init.duplex;
 
   for (let hop = 0; ; hop++) {
-    // 初回・追従先とも fetch 前に SSRF を検査する。
+    // 初回・追従先とも、fetch 前にスキーム・ポートと SSRF を検査する。
     await assertSsrfAllowed(currentUrl);
 
     let res: Response;

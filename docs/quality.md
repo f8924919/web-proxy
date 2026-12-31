@@ -7,16 +7,18 @@
 - 当てはまらない見出しは消す。既存の文書に答えがあれば、そこを指す。
 - 依頼で受け取った仕様やモックなど、後から正解の根拠として参照するものは、リポジトリに保存し、その場所を「正解の根拠」に書く。
 - 毎回は要らない詳細（手順、経緯、一覧）は別の文書に分け、ここには、いつ読むかと場所だけを書く。どの変更で何を行うかという判断の条件は、ここに残す。
-- 大きさの目安（UTF-8 のバイト数）: このファイルは約 5KB。CLAUDE.md は、共通部分が約 4KB、「プロジェクト」が約 1KB。超えるなら、足す前に削るか分ける。
+- 大きさの目安（UTF-8 のバイト数）: このファイルは約 6KB。CLAUDE.md は、共通部分が約 4KB、「プロジェクト」が約 1KB。超えるなら、足す前に削るか分ける。
 - いま守れていない約束は、守れているものと分けて、既知の穴として書く。
 - 推測でコマンドや合格条件を書かない。
 - 未設定であることを、許可の根拠にしない。
 
 ## 確認コマンド
 
-- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`。CI の必須チェック `test` と同じ 6 つ。並列でよいが、`typecheck` は `build` が書く `.next/types` を読むので、この 2 つは順に。
+- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`。CI の必須チェック `test` と同じ 6 つ。`build` は `.next` を作り直すので、ほかと並列にしない（`test` は `.next` を走査して落ち、`typecheck` は `.next/types` を読む）。残りは並列でよい。
 - どれも、外部サイトへの実際の中継、実ブラウザでの描画、Service Worker の登録と横取りを通らない。
-- 実際の経路: `npm run dev` を起動し、`npm run debug:browser -- <URL>`。中継したページをヘッドレスで開き、画面、console、通信、HTML を `scripts/.debug-out/` に残す（Service Worker が出した要求は入らない。dev サーバーのログで見る）。初回と `playwright` の更新後は `npx playwright install chromium` が要る。詳細は docs/setup.md §8。`next dev` が作る `AGENTS.md` はコミットしない（#375）。
+- 実際の経路: `npm run dev` を起動し、`npm run debug:browser -- <URL>`。結果を `scripts/.debug-out/` に残す（Service Worker の要求は入らない。サーバーのログで見る）。
+- ブラウザティアの SSRF 遮断と認証情報の送り先: `npm run check:egress`（Linux 用）。
+- どちらも、初回と `playwright` の更新後に `npx playwright install chromium` が要る（docs/setup.md §8）。
 
 ## 正解の根拠と、誤りの表れ方
 
@@ -28,7 +30,7 @@
 
 - 既定は認証なしのオープンプロキシで、`PROXY_AUTH_TOKEN` を設定したときだけ共有トークンを求める。コンテナは `0.0.0.0:3000` で待ち受ける。SSRF の遮断、中継先のスキームとポート、認証、レートと同時数の上限は、確認なしに緩めない。
 - 利用者が入れる URL とヘッダー、中継先の応答（HTML、CSS、ヘッダー、Cookie、転送先、大きさ、文字コード）は、どれも信頼できない入力。
-- 既知の穴: 中継したサイト同士は同じオリジンで動き、分離されない（#151、#156）。ブラウザティアは、第三者の Cookie も中継先のものとして保存する（#256）。Dockerfile の Playwright のタグ（1.61.0）は、そろえる約束の npm の版（1.65.2）とずれている（#372）。
+- 既知の穴: 中継したサイト同士は同じオリジンで動き、分離されない（#151、#156）。CDP 接続では内部と許可外ポートへの、内部網に届く上流プロキシでは内部への接続が残る（仕様 §SSRF（不弱化））。
 
 ## 復旧できないもの、利用者が自力で直せなくなる操作
 
@@ -39,7 +41,8 @@
 
 - SSRF の遮断、認証、中継先の制限、Cookie・Authorization の送り先、CORS、クライアント IP の特定、レート・同時数・本文の大きさの上限、プロキシ自身の画面のヘッダーと HTML エスケープ、ログの伏せ字を変えたとき、独立評価を行う。
 - `src/lib/proxy/rewrite.ts`（注入するスクリプトを含む）か `public/sw.js` の挙動を変えたとき、その形を含むページを実際の経路で開く。サーバー側の書き換え、注入スクリプト、Service Worker のうち 2 つ以上に及ぶなら、独立評価も行う。
-- 実行時の依存（`undici`、`playwright`、`next`、`node-html-parser` など）を更新したとき、CI の成功だけを根拠にせず、ビルドして起動し、外部のページを 1 つ中継する。`undici` は 7 系に固定（8 系は全経路が 502 になった。#236）。`playwright` は `PROXY_BROWSER_MODE=on` で中継し、サーバーのログに `[proxy/browser-fallback]` が出ないことを見る（ブラウザが動かなくても、通常の中継に戻って 200 を返す）。
+- `egressFilter.ts` か、`browserFetch.ts` の起動・遮断・認証情報を変えたとき、`check:egress` を通す。
+- 実行時の依存（`undici`、`playwright`、`next`、`node-html-parser` など）を更新したとき、CI の成功だけを根拠にせず、ビルドして起動し、外部のページを 1 つ中継する。`undici` は 7 系に固定（8 系は全経路が 502 になった。#236）。`playwright` は `check:egress` を通し、`PROXY_BROWSER_MODE=on` で中継してログに `[proxy/browser-fallback]` が出ないことを見る（ブラウザが動かなくても、通常の中継に戻って 200 を返す）。
 - 開発用の依存だけの更新は、lockfile に実行時の依存の変更が混ざっていないことを見れば足りる。
 - docs、コメント、文言だけの変更は、どれも対象外。
 

@@ -1,6 +1,7 @@
 // 中継対象スキーム・ポートの制限（オープンプロキシ乱用対策・#133）。
 // 中継先 URL のスキーム（http/https）とポート（既定 80/443・env で追加可）を許可リスト方式で
-// 検証する純粋関数群。中継本体（relayAsset / browseGuards）が上流取得の前に呼ぶ。
+// 検証する純粋関数群。入口（relayAsset / browseGuards）に加え、転送先とブラウザの要求を検査する
+// fetch.ts の assertSsrfAllowed と、egressFilter.ts からも呼ぶ。
 // 仕様: docs/spec/features/proxy.md §中継対象スキーム・ポートの制限（#133）
 
 // 既定で許可する中継先ポート（http=80 / https=443 の標準ポート）。

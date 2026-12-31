@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
-import { parseCookieValue } from "@/lib/proxy/auth";
+import { isIP } from "net";
+import { parseCookieValue } from "./auth";
 
 // サーバー側 Cookie jar（#151 Phase 1）。中継先の Set-Cookie をクライアントへ返さず、
 // セッション（__pxy_sid）× ターゲット origin 別にサーバー側へ保持する。これにより中継
@@ -58,10 +59,17 @@ export interface ParsedSetCookie {
   expiresAt: number | null;
   // 削除指示（Max-Age<=0 / 過去 Expires）。
   deleted: boolean;
+  // 以下は、ブラウザティアが同じ Cookie として登録し直すために残す。中継ティアの送信には使わない。
+  httpOnly: boolean;
+  partitioned: boolean;
+  // Domain 属性（先頭のドットなし・小文字）。null は指定なし（発行したホストだけ）。
+  domain: string | null;
+  // Path 属性。null は指定なし・不正（発行した URL から決まる既定の Path）。
+  path: string | null;
 }
 
-// 1 行の Set-Cookie を jar 格納用に解析する純粋関数。Domain は無視し、Max-Age（相対秒）/
-// Expires（絶対日時）から expiresAt を算出する。Max-Age は Expires より優先する（RFC 6265）。
+// 1 行の Set-Cookie を jar 格納用に解析する純粋関数。Max-Age（相対秒）/ Expires（絶対日時）
+// から expiresAt を算出する。Max-Age は Expires より優先する（RFC 6265）。
 // name=value の形でなければ null。
 export function parseSetCookie(
   setCookie: string,
@@ -77,6 +85,10 @@ export function parseSetCookie(
 
   let maxAge: number | null = null;
   let expires: number | null = null;
+  let httpOnly = false;
+  let partitioned = false;
+  let domain: string | null = null;
+  let path: string | null = null;
   for (const attr of attrs) {
     const aeq = attr.indexOf("=");
     const key = (aeq === -1 ? attr : attr.slice(0, aeq)).trim().toLowerCase();
@@ -87,6 +99,14 @@ export function parseSetCookie(
     } else if (key === "expires") {
       const t = Date.parse(v);
       if (!Number.isNaN(t)) expires = t;
+    } else if (key === "httponly") {
+      httpOnly = true;
+    } else if (key === "partitioned") {
+      partitioned = true;
+    } else if (key === "domain") {
+      domain = v.replace(/^\./, "").toLowerCase() || null;
+    } else if (key === "path") {
+      path = v.startsWith("/") ? v : null;
     }
   }
 
@@ -101,17 +121,36 @@ export function parseSetCookie(
     else expiresAt = expires;
   }
 
-  return { name, value, expiresAt, deleted };
+  return {
+    name,
+    value,
+    expiresAt,
+    deleted,
+    httpOnly,
+    partitioned,
+    domain,
+    path,
+  };
 }
 
-interface JarCookie {
-  value: string;
-  expiresAt: number | null;
+// Path 属性のない Cookie の既定の Path（RFC 6265 §5.1.4）。
+function defaultCookiePath(pathname: string): string {
+  return pathname.slice(0, pathname.lastIndexOf("/")) || "/";
+}
+
+// host が domain（先頭のドットなし）自身か、そのサブドメインか。
+export function domainMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith("." + domain);
+}
+
+// 保持中の Cookie。属性はブラウザティアが登録し直すために使う。
+export interface StoredCookie extends Omit<ParsedSetCookie, "deleted"> {
+  path: string;
 }
 
 interface Session {
   // origin → (cookie 名 → エントリ)
-  origins: Map<string, Map<string, JarCookie>>;
+  origins: Map<string, Map<string, StoredCookie>>;
   lastAccess: number;
 }
 
@@ -120,14 +159,17 @@ export class CookieJar {
   private lastGc = 0;
 
   // 上流レスポンスの Set-Cookie 群を格納する。deleted は除去、それ以外は upsert する。
-  // setCookies は res.headers.getSetCookie() の配列を渡す。
+  // setCookies は res.headers.getSetCookie() の配列、url は応答した URL を渡す（origin が
+  // 保持のキーになり、パスは Path 属性のない Cookie の既定の Path を決める）。
   store(
     sessionId: string,
-    origin: string,
+    url: string,
     setCookies: string[],
     now: number = Date.now()
   ): void {
     this.gc(now);
+    const { origin, hostname, pathname } = new URL(url);
+    const isIpHost = isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
     const session = this.touch(sessionId, now);
     let jar = session.origins.get(origin);
     if (!jar) {
@@ -143,13 +185,38 @@ export class CookieJar {
       }
       // 後勝ちで上書きするため、挿入順を最新化する目的で一度削除してから設定する。
       jar.delete(parsed.name);
-      jar.set(parsed.name, {
-        value: parsed.value,
-        expiresAt: parsed.expiresAt,
+      const { name, value, expiresAt, httpOnly, partitioned, domain } = parsed;
+      jar.set(name, {
+        name,
+        value,
+        expiresAt,
+        httpOnly,
+        partitioned,
+        // 発行元と関係のない Domain は、発行したホストだけの Cookie として扱う。
+        domain:
+          domain && !isIpHost && domainMatches(hostname, domain)
+            ? domain
+            : null,
+        path: parsed.path ?? defaultCookiePath(pathname),
       });
     }
     this.enforceOriginCap(jar);
     this.enforceSessionCap();
+  }
+
+  // store と同じだが、既に保持している名前は上書きしない。
+  storeMissing(
+    sessionId: string,
+    url: string,
+    setCookies: string[],
+    now: number = Date.now()
+  ): void {
+    const held = this.cookies(sessionId, new URL(url).origin, now);
+    const missing = setCookies.filter((setCookie) => {
+      const name = parseSetCookie(setCookie, now)?.name;
+      return !held.some((cookie) => cookie.name === name);
+    });
+    this.store(sessionId, url, missing, now);
   }
 
   // 当該セッション × origin の未失効エントリを name=value; … で連結して返す。
@@ -159,20 +226,41 @@ export class CookieJar {
     origin: string,
     now: number = Date.now()
   ): string {
+    return this.cookies(sessionId, origin, now)
+      .map((cookie) => `${cookie.name}=${cookie.value}`)
+      .join("; ");
+  }
+
+  // 当該セッション × origin の未失効エントリを、属性つきで返す（ブラウザティア用）。
+  cookies(
+    sessionId: string,
+    origin: string,
+    now: number = Date.now()
+  ): StoredCookie[] {
     const session = this.sessions.get(sessionId);
-    if (!session) return "";
+    if (!session) return [];
     session.lastAccess = now;
     const jar = session.origins.get(origin);
-    if (!jar) return "";
-    const out: string[] = [];
+    if (!jar) return [];
     for (const [name, cookie] of jar) {
       if (cookie.expiresAt !== null && cookie.expiresAt <= now) {
         jar.delete(name);
-        continue;
       }
-      out.push(`${name}=${cookie.value}`);
     }
-    return out.join("; ");
+    return [...jar.values()];
+  }
+
+  // ブラウザティアの中でサイトが削除した Cookie を取り除く。その間に別の応答が更新した
+  // もの（値が違うもの）は残す。
+  remove(
+    sessionId: string,
+    origin: string,
+    cookies: Pick<StoredCookie, "name" | "value">[]
+  ): void {
+    const jar = this.sessions.get(sessionId)?.origins.get(origin);
+    for (const { name, value } of cookies) {
+      if (jar?.get(name)?.value === value) jar.delete(name);
+    }
   }
 
   private touch(sessionId: string, now: number): Session {
@@ -185,7 +273,7 @@ export class CookieJar {
     return session;
   }
 
-  private enforceOriginCap(jar: Map<string, JarCookie>): void {
+  private enforceOriginCap(jar: Map<string, StoredCookie>): void {
     if (jar.size <= MAX_COOKIES_PER_ORIGIN) return;
     // Map は挿入順を保つため、最古から超過分を退避する。
     const excess = jar.size - MAX_COOKIES_PER_ORIGIN;

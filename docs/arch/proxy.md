@@ -24,6 +24,7 @@ src/
 │   └── proxy/
 │       ├── fetch.ts          # SSRF チェック付き fetch
 │       ├── browserFetch.ts   # ヘッドレスブラウザ中継（ブラウザバック中継・ティア判定・Cookie ウォーミング）
+│       ├── egressFilter.ts   # 自前 Chromium の通信を検査するローカルプロキシ（出口フィルタ）
 │       ├── rewrite.ts        # HTML / CSS URL 書き換え（SW 登録・GET フォーム横取り（keydown(Enter)・絶対クロスオリジン action 含む。#164）・クリックナビ横取り（history.pushState/replaceState 上書き・Navigation API navigate 横取り含む。#172）・document.domain シム・実行時リクエスト横取りシム（pg() フォールバック含む。#172／動的挿入要素の src 横取り＝buildElementSrcRewrite 含む。#174）<script> 注入含む）
 │       ├── proxyPath.ts      # アセット中継 URL スキーム（パス反映）の組み立て・復元（純粋関数。#100）
 │       ├── browsePath.ts     # ブラウズ URL スキーム（パス反映）の組み立て・復元（純粋関数。#115）
@@ -202,19 +203,26 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 | `nextRedirectMethod(status, method, replayableBody)` | 追従時のメソッド／ボディ送出可否を決定                              |
 
 - **認証情報の保護**: 追従先が**元リクエストと別オリジン**なら `stripCredentialHeaders` で `Authorization` / `Cookie` を落としてから次へ。
-- **SSRF 再チェック**: 毎ホップ `assertSsrfAllowed(url)`（後述 SSRF チェックを関数化したもの）を適用。追従先が内部 IP 等でも `SsrfBlockedError`（403）。
+- **SSRF 再チェック**: 毎ホップ `assertSsrfAllowed(url)`（後述 SSRF チェックを関数化したもの）を適用。追従先が内部 IP 等でも `SsrfBlockedError`、許可外のスキーム・ポートでも `TargetNotAllowedError`（どちらも 403）。
 - **メソッド / ボディ**: `301/302/303` は `GET`・ボディなしへ降格。`307/308` はメソッド保持だが、`ReadableStream` ボディ（再送不可）は安全側で `GET`・ボディなしに降格。
 - **タイムアウト**: 全ホップで 1 つの `AbortSignal.timeout(10_000)` を共有（合計 10 秒）。
 
-### SSRF チェック（`assertSsrfAllowed(url)` / `isSsrfBlocked(ip)`）
+### SSRF チェック（`assertSsrfAllowed(url)` / `resolveSsrfAllowed(hostname)` / `isSsrfBlocked(ip)`）
 
-初回・追従先の双方から呼ぶ非同期ヘルパーに集約する。
+初回・追従先の双方から呼ぶ非同期ヘルパーに集約する。`assertSsrfAllowed` は URL のスキームとポートを [`isAllowedTarget`](#srclibproxytargetpolicyts中継対象スキームポート制限133) で確かめてから、ホスト名を `resolveSsrfAllowed` に渡す。後者は検査済みのアドレスを返す（[出口フィルタ](#srclibproxyegressfilterts)がそのまま接続先に使う）。
 
 1. `URL` でパース（失敗なら例外）
-2. `dns.promises.lookup(hostname, { all: true, verbatim: true })` で**全アドレス（A / AAAA）**を解決
+2. `URL.hostname` が IPv6 に付ける角括弧を外し、`dns.promises.lookup(hostname, { all: true, verbatim: true })` で**全アドレス（A / AAAA）**を解決する。角括弧付きのままでは `ENOTFOUND` になり、公開の宛先は中継できず、ブロック対象も 403 でなく 502 になる（[#374](https://github.com/f8924919/web-proxy/issues/374)）
 3. 解決した**各 IP** を `isSsrfBlocked` でブロックリスト照合する（[プロキシ機能仕様 §SSRF 対策](../spec/features/proxy.md#ssrf-対策) 参照）。1 つでも一致すれば `SsrfBlockedError` を throw
 
-`isSsrfBlocked(ip)` は `net.isIP` で IPv4 / IPv6 を判定し、それぞれのブロックリスト（IPv4: ループバック / RFC1918 / リンクローカル / CGNAT `100.64.0.0/10` / 未指定。IPv6: `::1` / `fc00::/7` / `fe80::/10` / `::`。IPv4-mapped `::ffff:a.b.c.d` は対応 IPv4 として判定）と照合する純粋関数（[#129](https://github.com/f8924919/web-proxy/issues/129) / [#130](https://github.com/f8924919/web-proxy/issues/130)）。
+`isSsrfBlocked(ip)` は `net.isIP` で IPv4 / IPv6 を判定し、それぞれの規則と照合する純粋関数（[#129](https://github.com/f8924919/web-proxy/issues/129) / [#130](https://github.com/f8924919/web-proxy/issues/130) / [#374](https://github.com/f8924919/web-proxy/issues/374)）。
+
+- **IPv4** はブロックリスト方式（ループバック / RFC1918 / リンクローカル / CGNAT `100.64.0.0/10` / 未指定）。
+- **IPv6** は許可リスト方式。IPv4 を埋め込む形は中の IPv4 を取り出して IPv4 の規則に渡し、それ以外は公開ユニキャスト `2000::/3`（文書用の範囲を除く）だけを許す。遮断する範囲を並べる方式は、並べ忘れた範囲が許可になるので採らない。
+- 判定は、文字列の前方一致ではなく、16bit の値 8 個に展開して行う（`expandV6`）。同じアドレスが、名前解決を通ると `::ffff:127.0.0.1`、URL に直接書くと `::ffff:7f00:1` と、違う表記で届くため。
+- IPv4 と IPv6 で方式が違うので、IPv4 のマルチキャストなどブロックリストに無い IPv4 は、埋め込んだ形でも通る（`::ffff:224.0.0.1`）。
+
+**IP を直接書いた URL を守るのは、この事前検査だけ**である。Node の `net` は宛先が IP なら名前解決を省くため、次節の `connect.lookup` フックは呼ばれない。解決が無いのでリバインディングは起きず、検査した IP がそのまま接続先になる。`browserFetch` の `installSsrfGuard` と遷移先の検査も、独自に名前解決をせずこの関数を呼び、判定が分かれないようにする。
 
 #### DNS リバインディング / TOCTOU 対策（IP ピン留め・undici `Agent`）
 
@@ -228,7 +236,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 >
 > このため `tests/lib/proxy/proxyFetch.wiring.test.ts` は `instanceof` ではなくメッセージ文字列で遮断を検証している。実運用と同じ**単一 realm** での挙動（`instanceof` が成立して 403 経路に入ること）は Jest では原理的に検証できないため、`node --test` の別レーン（`tests/realm/`・`npm run test:realm`）で担保する（[テスト方針](../testing/policy.md) §1.2・[#250](https://github.com/f8924919/web-proxy/issues/250)）。将来 edge runtime を採用する場合は realm が分かれるため、判定方法の再検討が必要になる。
 
-> **ブラウザバック中継の残存制約**: Chromium は接続時に自前再解決するため同様のピン留めができない。`installSsrfGuard` の `context.route` 照合までで、リバインディングの窓は残る（[機能仕様 §SSRF（不弱化）](../spec/features/proxy.md#ssrf不弱化)）。
+ブラウザティアの自前 Chromium は、[出口フィルタ](#srclibproxyegressfilterts)が同じ考え方で接続先を固定する。
 
 ##### undici のメジャーバージョン制約（7 系固定・#236）
 
@@ -246,12 +254,13 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 ### エラー型
 
-| エラークラス            | 意味                                                                       |
-| ----------------------- | -------------------------------------------------------------------------- |
-| `SsrfBlockedError`      | SSRF ブロック（403 を返す）。事前検査・`connect.lookup` 由来のいずれも 403 |
-| `FetchTimeoutError`     | タイムアウト / 到達不能（502 を返す）。原因例外を `cause` に保持（#236）   |
-| `TooManyRedirectsError` | リダイレクト追従が上限超過（502 を返す）                                   |
-| `BodyTooLargeError`     | 中継本文が上限超過（413 を返す。#134）                                     |
+| エラークラス            | 意味                                                                                                                                                                                                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SsrfBlockedError`      | SSRF ブロック（403 を返す）。事前検査・`connect.lookup` 由来のいずれも 403                                                                                                                                                                                                                        |
+| `TargetNotAllowedError` | 転送先やブラウザの要求の宛先が、許可外のスキーム・ポート（#133）。`SsrfBlockedError` の派生で、呼び出し側の扱い（403、フォールバックしない）を共有する。名前を分けるのは、テストと検査スクリプトで、アドレスの遮断と取り違えないため。`SsrfBlockedError` と同じく、403 を返すときにログは出さない |
+| `FetchTimeoutError`     | タイムアウト / 到達不能（502 を返す）。原因例外を `cause` に保持（#236）                                                                                                                                                                                                                          |
+| `TooManyRedirectsError` | リダイレクト追従が上限超過（502 を返す）                                                                                                                                                                                                                                                          |
+| `BodyTooLargeError`     | 中継本文が上限超過（413 を返す。#134）                                                                                                                                                                                                                                                            |
 
 #### ステータス写像のテスト（#250）
 
@@ -338,10 +347,12 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 ### 待機・Cookie 変換（純粋関数）
 
-| 純粋関数                        | 役割                                                                                                                                                                                                            |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `resolveBrowserWaitConfig(env)` | `PROXY_BROWSER_WAIT_UNTIL` / `PROXY_BROWSER_TIMEOUT_MS` / `PROXY_BROWSER_SETTLE_MS` を検証して `{ waitUntil, timeoutMs, settleMs }` を返す（不正値は既定へフォールバック。`debug-browser.mjs` と同方針、#39）   |
-| `cookieToSetCookie(cookie)`     | Playwright の cookie オブジェクトを `Set-Cookie` 文字列へ変換する。`Domain` は付けず（`cookieJar.store` が origin 別に保持）、`Path` / `Secure` / `HttpOnly` / `SameSite` / 永続 cookie の `Expires` を反映する |
+| 純粋関数                               | 役割                                                                                                                                                                                                                                 |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `resolveBrowserWaitConfig(env)`        | `PROXY_BROWSER_WAIT_UNTIL` / `PROXY_BROWSER_TIMEOUT_MS` / `PROXY_BROWSER_SETTLE_MS` を検証して `{ waitUntil, timeoutMs, settleMs }` を返す（不正値は既定へフォールバック。`debug-browser.mjs` と同方針、#39）                        |
+| `cookieToSetCookie(cookie)`            | Playwright の cookie オブジェクトを `Set-Cookie` 文字列へ変換する。`Domain` はサブドメインにも送る Cookie にだけ付ける。値は UTF-8 のバイト列（1 文字 1 バイトの文字列）にする。そうしないと、非 ASCII の値で `Headers` が例外になる |
+| `cookieBelongsToHost(cookie, host)`    | その Cookie が `host` に送られるものかを、Playwright の `domain`（先頭の `.` の有無）で判定する                                                                                                                                      |
+| `diffCookies(before, after, finalUrl)` | 登録直後と取得後の Cookie を比べ、jar へ戻す追加・更新と、変わらなかったもの、削除を返す。同じ Cookie かどうかは、ブラウザと同じく名前・`Domain`・`Path`・区画（`Partitioned`）で決める                                              |
 
 ### CSSOM スタイルの実体化（DOM 操作関数・#120）
 
@@ -382,6 +393,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 | `browserBackendFromEnv(env)` | `PROXY_BROWSER_CDP_URL` があれば `{ mode: "cdp", endpoint }`、無ければ `{ mode: "launch" }` を返す（既定 launch） |
 
 - **`getBrowser()` の分岐**: `mode==="cdp"` なら `chromium.connectOverCDP(endpoint)`（外部サービス）、`launch` なら `chromium.launch()`（自前 Chromium 同梱）。いずれも `Browser` 型を返すため呼び出し側は不変。
+- **起動の失敗を残さない**: 起動中の Promise（`launching`）は、失敗したときも `null` に戻す。残すと、一度の失敗で以後の要求がすべて同じ例外になる。
 - **切断時の再接続**: 取得した `Browser` の `disconnected` で共有参照（`sharedBrowser`）を `null` に戻し、次回呼び出しで再接続させる（外部 CDP は idle 切断し得るため。launch も同様にクラッシュ復帰）。`isConnected()` チェックと併用。
 - **同時実行・タイムアウト・リーク防止（本番）**: `PROXY_BROWSER_MAX_CONCURRENCY`（既定 2）の簡易セマフォ、`PROXY_BROWSER_TIMEOUT_MS`（既定 15000）、context はリクエスト単位で `finally` に `close()`（ブラウザは再利用）。本番想定値は [setup.md §9](../setup.md#9-本番デプロイブラウザ実行基盤71) を参照。
 
@@ -397,21 +409,48 @@ egress IP が支配的なため、最小実装に留める（突破は保証し�
 | `STEALTH_LAUNCH_ARGS`      | 自前 `chromium.launch()` に渡す Chrome フラグ（`--disable-blink-features=AutomationControlled`）                                                                                             |
 | `STEALTH_INIT_SCRIPT`      | 全 context に注入する init script（`navigator.webdriver` を隠す）                                                                                                                            |
 
-- **egress IP（プロキシ経路）**: `getBrowser()` の `launch` 分岐で `browserProxyFromEnv()` が非 `undefined` なら `chromium.launch({ proxy, ... })` に渡す（ブラウザ全体に適用）。CDP 分岐は外部サービス側の IP プールに委ねるため適用しない。SSRF ガード（`installSsrfGuard`）は上流プロキシ有無に関わらず維持。
+- **egress IP（プロキシ経路）**: `openBrowser()` の `launch` 分岐で、`browserProxyFromEnv()` の結果を[出口フィルタ](#srclibproxyegressfilterts)の上流として渡す。`chromium.launch` の `proxy` は常にフィルタを指す。CDP 分岐は外部サービス側の IP プールに委ねるため適用しない。
 - **stealth（launch のみ・args）**: `launch` 分岐で `STEALTH_LAUNCH_ARGS` を付与。CDP（外部サービス）はサービス側 stealth に委ねるため args は渡せない（接続のみ）。
 - **stealth（両バックエンド・init script）**: `browserFetch` の `newContext` 直後に `context.addInitScript(STEALTH_INIT_SCRIPT)` を呼ぶ。launch / CDP の両方で各ページのスクリプト実行前に `navigator.webdriver` を隠す。
-- **テスト**: `browserProxyFromEnv`（純粋関数）と stealth 定数の内容を単体テスト対象とする。`launch`/`addInitScript` の I/O 配線は[テスト方針](../testing/policy.md)によりテスト対象外。
+- **テスト**: `browserProxyFromEnv`（純粋関数）と stealth 定数の内容を単体テスト対象とする。`addInitScript` の I/O 配線は[テスト方針](../testing/policy.md)によりテスト対象外。
 
 ### `browserFetch(url, options?)`（ランタイム配線・I/O）
 
 - **Playwright は遅延ロード**（`await import("playwright")`）。ティアが使われない限り読み込まない（バンドル肥大・常時ロードを避ける）。バックエンドは `getBrowser()` が `browserBackendFromEnv()` に従い launch / CDP を選ぶ（#71）。
-- **SSRF**: 初回ナビゲーション URL に `assertSsrfAllowed`（`fetch.ts` から公開）を適用し、ブラウザの**全サブリクエスト**にも `context.route` 傍受で**全アドレス（A / AAAA）**のブロックリスト照合（IPv4 / IPv6 両対応）を適用する（1 つでもブロック対象なら中断）。ただし Chromium の接続時再解決のため IP ピン留めはできず、リバインディングの残存窓がある（[機能仕様 §SSRF（不弱化）](../spec/features/proxy.md#ssrf不弱化)）。
-- **コンテキスト**: 既定 UA（`PROXY_USER_AGENT` で上書き可、`fetch.ts` の `DEFAULT_USER_AGENT`）と `options.headers`（`Cookie` / `Authorization` 等）を `extraHTTPHeaders` として適用し、リクエストごとに新規 context を作って分離する。
-- **取得**: `page.goto`（`resolveBrowserWaitConfig` の待機）→ settle 待ち → `inlineCssomStyles` 実体化 → **DOM サイズ概算（`measureDomByteLength`）で上限超過なら打ち切り（#144）** → `page.content()`（本文）/ `page.url()`（finalUrl）。失敗時もベストエフォートで収集して返す。
-- **Cookie ウォーミング**: `context.cookies()` を `cookieToSetCookie` で `Set-Cookie` 化し、`text/html` の `Response` ヘッダーへ載せる。以降は `relayBrowse` がこれを `cookieJar.store(...)` で jar へ取り込む（ブラウザへは返さない）。
+- **SSRF**: 3 つの層で守る（[機能仕様 §SSRF（不弱化）](../spec/features/proxy.md#ssrf不弱化)）。
+  - **接続**: 自前 Chromium の通信は[出口フィルタ](#srclibproxyegressfilterts)が止める。主となる防御はこれ。
+  - **要求**: `installSsrfGuard` の `context.route` 傍受。Playwright は転送の 2 ホップ目以降でハンドラを呼ばず、WebSocket と先読みでも呼ばないため、これだけでは足りない。CDP 接続のためと、多層防御として残す。`route.fetch({ maxRedirects: 0 })` で受けた転送を `route.fulfill` で返しても、Chromium がその転送を追い、ハンドラは呼ばれない。
+  - **本文**: `recordNavigations` がメインフレームの遷移を記録し、`assertNavigationsAllowed` が `page.content()` の**後**に検査する。前に置くと、JS や meta refresh による遷移を取りこぼす。`page.content()` は遷移と重なると例外になるので、例外のときも検査し、遮断なら `SsrfBlockedError` を優先する（そのままでは中継ティアへフォールバックし、403 にならない）。自前 Chromium では接続は既に止まっており、403 として返すための判定にあたる。
+- **コンテキスト**: 既定 UA（`PROXY_USER_AGENT` で上書き可、`fetch.ts` の `DEFAULT_USER_AGENT`）を適用し、リクエストごとに新規 context を作って分離する。
+- **認証情報**（[機能仕様 §ブラウザティアでの Cookie / Authorization](../spec/features/proxy.md#ブラウザティアでの-cookie--authorization)）: `extraHTTPHeaders` は使わない。context のすべての要求に付くため第三者にも届き、一方で Chromium は最初のページ読み込みからその `Cookie` を落とす。
+  - **Cookie**（`installCookies`）: `options.cookies`（jar の属性つきの Cookie）を CDP の `Network.setCookies` で登録する。`context.addCookies` は `Partitioned` を「第三者の枠の中」の Cookie としてしか登録できず、対象に送られない。1 件でも不正だと全件が拒まれるので、失敗したら 1 件ずつやり直す。属性をそろえるのは、サイトの更新が別の Cookie として並び、古い値も送られ続けるのを防ぐため。`HttpOnly` を一律に付けると、JS が書き直す確認用の Cookie を更新できず、確認ページを通れなくなる。
+  - 公開サフィックスの `Domain` を渡すと、Chromium は拒まずに、そのサフィックス自身のホストの Cookie にする。別のサイトへ届くので、登録後に対象のホストのものでなければ消す。
+  - **Authorization**（`attachAuthorization`）: 専用の CDP セッションの `Fetch.enable` で、対象 origin の要求だけを止めて付ける。止めるのは転送のホップごとで、付けたヘッダーは次のホップへ引き継がれない。`route.continue({ headers })` は、Playwright が転送先にも同じヘッダーを付け直すため使えない。
+- **取得**: `page.goto`（`resolveBrowserWaitConfig` の待機）→ settle 待ち → `inlineCssomStyles` 実体化 → **DOM サイズ概算（`measureDomByteLength`）で上限超過なら打ち切り（#144）** → `page.content()`（本文）/ `page.url()`（finalUrl）。失敗時もベストエフォートで収集して返すが、`page.url()` が http(s) でない（何も読み込めていない）ときは例外にして、中継ティアへのフォールバックに任せる。
+- **Cookie ウォーミング**: `diffCookies` の更新分を `cookieToSetCookie` で `Set-Cookie` 化し、`text/html` の `Response` ヘッダーへ載せる。以降は `relayBrowse` がこれを `cookieJar.store(...)` で jar へ取り込む（ブラウザへは返さない）。削除分は `removedCookies`、変わらなかったものは `unchangedCookies` で返し、`relayBrowse` の `fetchViaBrowser` が反映する。後者は、対象と別の origin で終わったときだけ、その jar にない名前を足すのに使う。削除を `Set-Cookie` で表さないのは、別のサイトで終わったときに保存先の origin が対象と異なるため。
 - **ライフサイクル**: ブラウザはプロセス内で再利用し、context はリクエストごとに作って確実に close する。同時実行数を上限（`PROXY_BROWSER_MAX_CONCURRENCY`、既定 2）で絞る。
-- **テスト**: 純粋関数（上記）のみ単体テスト対象。ブラウザ I/O は[テスト方針](../testing/policy.md)によりテスト対象外。
+- **テスト**: 純粋関数（上記）を単体テスト対象とする。SSRF に関わる配線（フィルタつきの起動、起動失敗時のやり直し、`installSsrfGuard` の判定、遷移先の検査）は、`playwright` を差し替えて確かめる（`tests/lib/proxy/ssrfTarget.test.ts`・[テスト方針](../testing/policy.md) §1.3）。認証情報の渡し方も同じ方法で確かめる（`tests/lib/proxy/browserFetch.wiring.test.ts`）。第三者に届かないことと、jar との往復は、`npm run check:egress` が実際の Chromium で確かめる。それ以外のブラウザ I/O はテスト対象外。
 - **既知の制約（#123）**: 配信する `page.content()` は hydration 後の DOM のため、クライアントの再 hydration で React の hydration エラー（`#418` 等）が console に多発する。実害なし（コンソールノイズ）と切り分け済みで、低減策は体験を壊すリスクから意図的に見送る。詳細は[機能仕様 §既知の制約: クライアント再 hydration](../spec/features/proxy.md#既知の制約-クライアント再-hydration123)。
+
+---
+
+## `src/lib/proxy/egressFilter.ts`
+
+> 関連仕様: [プロキシ機能仕様 §SSRF（不弱化）](../spec/features/proxy.md#ssrf不弱化)
+
+**役割**: 自前 Chromium の通信を必ず通すローカルの HTTP プロキシ（出口フィルタ）。要求ごとに宛先を検査し、検査に通ったアドレスにだけ接続する。`browserFetch.ts` の `openBrowser()` が Chromium と一緒に起動し、ブラウザの切断で閉じる。
+
+**プロキシにする理由**: Playwright の傍受は要求の種類ごとに抜けがあり（前節）、種類を並べて塞ぐ方式では、並べ忘れと Chromium の新機能が穴になる。接続の段階に置けば、通信の種類によらず 1 か所で検査できる。検査と接続を同じ処理が行うので、アドレスの固定もできる。
+
+- **検査と接続**: どの経路も `resolveDestination` を先に呼び、宛先のポート（`allowedPortsFromEnv`）とアドレス（`resolveSsrfAllowed`）を検査する。上流なしでは、返ったアドレスだけを `net.connect` の `lookup` で渡し、再解決しない。`http://` は絶対形式の要求を受けて中継し、`https://` と WebSocket は CONNECT のトンネルで、中身には触れない（TLS と HTTP/2 は Chromium と中継先の間で保たれる）。
+- **上流プロキシ**: `http` / `https` の上流へは、平文を絶対形式で、それ以外を CONNECT で渡す。`socks5` へは、すべてトンネルで渡す（認証なし。Chromium も SOCKS5 の認証に対応していない）。上流の認証情報はフィルタが付け、Chromium には渡さない。**検査を省くのは、設定された上流への接続だけ**にする。上流の IP やポートを許可リストに足すと、ページから上流のホストへ届くようになる。
+- **`undici` の `ProxyAgent` / `Socks5ProxyAgent` は使わない**: 前者は平文にも CONNECT を使い、`:80` への CONNECT を断る上流で失敗する。後者は、応答と続くデータが同じ塊で届くとデータを失う（7.30.5 で確認）。
+- **遮断の伝え方**: 平文の要求は、エラー応答を返さずに切断する。応答の本文が、ページの内容として扱われないようにするため。CONNECT には 403 / 502 を返す。
+- **認証**: 起動ごとの乱数を `chromium.launch` の `proxy` に渡し、合わない要求には 407 を返す。同じホストの別プロセスに、出口や上流の認証情報を使わせないため。
+- **ループバックの除外を取り消す**: Chromium は既定で `localhost` やリンクローカルをプロキシに通さない。`bypass: "<-loopback>"` でこれを取り消す。Playwright も既定で付けるが、環境変数で外せるため明示する。
+- **WebRTC**: UDP はプロキシを通らない。`EGRESS_LAUNCH_ARGS`（`browserFetch.ts`）で止める。有効な引数の名前は headless shell と通常の Chromium で異なり、効かない名前は警告なしに無視されるので、両方を渡す。
+- **切断の扱い**: `error` のリスナーは、最初の `await` より前に付ける。名前解決の間に相手が切断すると、リスナーの無い `error` でプロセスが落ちるため。
+- **テスト**: `tests/lib/proxy/egressFilter.test.ts`（[テスト方針](../testing/policy.md) §1.4）。Chromium が本当にすべての通信をフィルタへ通すかは Jest では確かめられず、`npm run check:egress`（[setup.md §8.5](../setup.md#85-出口フィルタの検査実際の-chromium)）で見る。
 
 ---
 
@@ -518,7 +557,7 @@ interface RbiBackend {
 
 ### セキュリティ要件
 
-- **SSRF**: RBI 経路は中継・ブラウザティアをスキップするため、そのままでは `assertSsrfAllowed` を一度も通らない。**`createSession` 前に `assertSsrfAllowed(targetUrl)` を必須**とし、RBI が SSRF 踏み台になる穴を塞ぐ（2026-07-05 ユーザー確認済み）。ただし実際のナビゲーションは RBI 側 Chromium が再解決するため IP ピン留めは効かず、`browserFetch` と同様のリバインディング残存窓がある（既知の制約）。
+- **SSRF**: RBI 経路は中継・ブラウザティアをスキップするため、そのままでは `assertSsrfAllowed` を一度も通らない。**`createSession` 前に `assertSsrfAllowed(targetUrl)` を必須**とし、RBI が SSRF 踏み台になる穴を塞ぐ（2026-07-05 ユーザー確認済み）。ただし実際のナビゲーションは RBI 側 Chromium が再解決するため IP ピン留めは効かず、`browserFetch` の CDP 接続と同様に、検査の後の通信は止められない（既知の制約）。
 - **sessionUrl はケーパビリティ URL**: 302 の `Location`（履歴・`Referer` に残る）に載るため、推測不能な ID・TTL 束縛（可能なら初回接続で失効する単回バインド）を要件とする。`sessionUrl` のオリジンは `RBI_BASE_URL` に一致することを検証する（オープンリダイレクト防止）。
 - **認証境界**: `PROXY_AUTH_TOKEN` 有効時、302 誘導はユーザーを認証ゲート外（RBI バックエンド）へ出す。RBI 側認証との橋渡しは本採用時の検討事項。
 
@@ -855,11 +894,17 @@ SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエス
 ### データ構造
 
 ```ts
-// Map<sessionId, { origins: Map<origin, Map<cookieName, JarCookie>>, lastAccess }>
-interface JarCookie {
+// Map<sessionId, { origins: Map<origin, Map<cookieName, StoredCookie>>, lastAccess }>
+interface StoredCookie {
+  name: string;
   value: string;
-  expiresAt: number | null;
-} // null = セッション cookie
+  expiresAt: number | null; // null = セッション cookie
+  // 以下はブラウザティアが同じ Cookie として登録し直すための属性。中継ティアは見ない。
+  httpOnly: boolean;
+  partitioned: boolean;
+  domain: string | null; // null = 発行したホストだけ
+  path: string;
+}
 ```
 
 ### セッション識別（純粋関数 + 生成）
@@ -868,18 +913,22 @@ interface JarCookie {
 - **`newSessionId(): string`**: `crypto.randomUUID()` で不透明なセッション ID を生成する。
 - **`buildSessionCookie(sessionId, basePath): string`**: `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる純粋関数（`buildAuthCookie` に倣い `Secure` は付けない＝TLS 終端構成）。
 - **`resolveSession(cookieHeader): { id, isNew }`**: 受信 `Cookie` から `__pxy_sid` を読む（`auth.ts` の `parseCookieValue` を再利用）。あれば `{ id, isNew: false }`、無ければ新規 `{ id: newSessionId(), isNew: true }`。`isNew` の場合のみ呼び出し側がレスポンスへ `buildSessionCookie` を `Set-Cookie` する。
-- **`parseSetCookie(setCookie, now): { name, value, expiresAt, deleted } | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Domain` は無視、`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
+- **`parseSetCookie(setCookie, now): ParsedSetCookie | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
 
 ### `CookieJar`（シングルトン `cookieJar`）
 
-- **`store(sessionId, origin, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`deleted` は除去・それ以外は upsert する。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。
+- **`store(sessionId, url, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`url` の origin の下で、`deleted` は除去・それ以外は upsert する。`Domain` が発行元のホストと合わない、またはホストが IP なら、発行したホストだけの Cookie とする。`Path` がなければ `url` から既定の Path を決める（RFC 6265 §5.1.4）。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。
 - **`cookieHeader(sessionId, origin, now?): string`**: 当該セッション × origin の未失効エントリを `name=value; …` で連結して返す（無ければ空文字）。
+- **`storeMissing(sessionId, url, setCookies, now?)`**: `store` と同じだが、既に保持している名前は上書きしない。
+- **`cookies(sessionId, origin, now?): StoredCookie[]`**: 同じエントリを属性つきで返す（ブラウザティア用）。
+- **`remove(sessionId, origin, cookies)`**: ブラウザティアの中でサイトが削除した Cookie を取り除く。値が変わっているもの（取得中に別の応答が更新したもの）は残す。
 - **GC**: 最終アクセスから `SESSION_TTL_MS` を過ぎたセッション・期限切れエントリを回収する。セッション総数の上限も設け、超過時は最古から退避する（`rateLimit.ts` の `evictExpired` と同方針）。スループット影響を避けるため `store` 呼び出し時に間引いて実行する。
 
 ### 呼び出し経路
 
 - 往路: `relayAsset` / `browse` 系 route が `resolveSession(req)` → `cookieJar.cookieHeader(id, targetOrigin)` で `jarCookie` を得て、`forwardableRequestHeaders` / `relayRequestHeaders` の第 3 引数へ渡す。
-- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, new URL(finalUrl).origin, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH))` を付ける。
+- 往路（ブラウザティア）: `relayBrowse` の `fetchViaBrowser` が、`browserFetch` を呼ぶ直前に `cookieJar.cookies(id, targetOrigin)` を読んで渡す。自動昇格では、直前の中継ティアの応答で得た Cookie も含まれる。
+- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, finalUrl, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH))` を付ける。
 
 ---
 
@@ -954,7 +1003,7 @@ export const assetRateLimiter = new RateLimiter(600); // /api/proxy 用
 
 ## `src/lib/proxy/targetPolicy.ts`（中継対象スキーム・ポート制限・#133）
 
-**役割**: オープンプロキシ乱用対策として、中継先 URL のスキーム・ポートを許可リスト方式で検証する純粋関数群。中継本体（`relayAsset` / `browseGuards`）が上流取得の前に呼ぶ。仕様は [機能仕様 §中継対象スキーム・ポートの制限](../spec/features/proxy.md#中継対象スキームポートの制限133)。
+**役割**: オープンプロキシ乱用対策として、中継先 URL のスキーム・ポートを許可リスト方式で検証する純粋関数群。入口（`relayAsset` / `browseGuards`）が上流取得の前に呼ぶ。転送先とブラウザの要求は、`fetch.ts` の `assertSsrfAllowed` と `egressFilter.ts` が、接続の前に同じ許可リストで検査する。仕様は [機能仕様 §中継対象スキーム・ポートの制限](../spec/features/proxy.md#中継対象スキームポートの制限133)。
 
 - **`isAllowedTarget(parsed: URL, allowedPorts: Set<number>): boolean`**: スキームが `http:` / `https:` で、かつポート（明示なしはスキーム既定 80 / 443 を補完）が `allowedPorts` に含まれれば `true`。許可外は中継せず呼び出し側が `403` を返す。
 - **`allowedPortsFromEnv(env = process.env): Set<number>`**: 既定の `{80, 443}` に、`PROXY_ALLOWED_PORTS`（カンマ区切り）の `1`〜`65535` の整数を追加した集合を返す。不正値は無視。既定の 80 / 443 は常に含まれ env で外せない。

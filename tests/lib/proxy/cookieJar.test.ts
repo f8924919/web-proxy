@@ -56,18 +56,44 @@ describe("resolveSession", () => {
 
 describe("parseSetCookie", () => {
   test("name=value を取り出し、属性が無ければ expiresAt は null（セッション cookie）", () => {
-    expect(parseSetCookie("sid=abc; Path=/; Domain=example.com", 1000)).toEqual(
-      {
-        name: "sid",
-        value: "abc",
-        expiresAt: null,
-        deleted: false,
-      }
-    );
+    expect(parseSetCookie("sid=abc", 1000)).toEqual({
+      name: "sid",
+      value: "abc",
+      expiresAt: null,
+      deleted: false,
+      httpOnly: false,
+      partitioned: false,
+      domain: null,
+      path: null,
+    });
   });
 
+  test("HttpOnly / Partitioned / Domain / Path を、大文字小文字を問わず読む", () => {
+    expect(
+      parseSetCookie(
+        "sid=abc; HTTPONLY; partitioned; Domain=.Example.COM; path=/App",
+        1000
+      )
+    ).toMatchObject({
+      httpOnly: true,
+      partitioned: true,
+      domain: "example.com",
+      path: "/App",
+    });
+  });
+
+  test.each(["sid=abc; Domain=; Path=", "sid=abc; Domain=.; Path=app"])(
+    "空や不正な Domain / Path は指定なしとして扱う（%s）",
+    (raw) => {
+      expect(parseSetCookie(raw, 1000)).toMatchObject({
+        domain: null,
+        path: null,
+      });
+    }
+  );
+
   test("Max-Age を相対秒として now からの絶対時刻に変換する", () => {
-    expect(parseSetCookie("sid=abc; Max-Age=100", 1000)).toEqual({
+    expect(parseSetCookie("sid=abc; Max-Age=100", 1000)).toMatchObject({
       name: "sid",
       value: "abc",
       expiresAt: 1000 + 100 * 1000,
@@ -162,5 +188,93 @@ describe("CookieJar", () => {
     jar.store("s2", ORIGIN_B, ["sid=bbb"], farFuture);
     expect(jar.cookieHeader("s1", ORIGIN_A, farFuture)).toBe("");
     expect(jar.cookieHeader("s2", ORIGIN_B, farFuture)).toBe("sid=bbb");
+  });
+
+  // ブラウザティアが同じ Cookie として登録し直すための属性。
+  describe("属性つきの読み出し（cookies）", () => {
+    const stored = (url: string, setCookie: string) => {
+      const jar = new CookieJar();
+      jar.store("s1", url, [setCookie], 0);
+      return jar.cookies("s1", new URL(url).origin, 0)[0];
+    };
+
+    test("値と属性をそのまま返す", () => {
+      expect(
+        stored(
+          "https://www.a.example/x",
+          "sid=1; Max-Age=9; HttpOnly; Partitioned; Domain=a.example; Path=/p"
+        )
+      ).toEqual({
+        name: "sid",
+        value: "1",
+        expiresAt: 9000,
+        httpOnly: true,
+        partitioned: true,
+        domain: "a.example",
+        path: "/p",
+      });
+    });
+
+    test.each([
+      ["https://a.example/", "a.example", "a.example"],
+      ["https://a.example/", "b.example", null],
+      ["https://a.example/", "www.a.example", null],
+      ["https://nota.example/", "a.example", null],
+      ["https://93.184.216.34/", "93.184.216.34", null],
+      ["https://93.184.216.34/", "216.34", null],
+      ["https://[2606:4700::1]/", "[2606:4700::1]", null],
+    ])("%s が Domain=%s を出したら %p とする", (url, domain, expected) => {
+      expect(stored(url, `sid=1; Domain=${domain}`).domain).toBe(expected);
+    });
+
+    test.each([
+      ["https://a.example", "/"],
+      ["https://a.example/login", "/"],
+      ["https://a.example/app/login", "/app"],
+      ["https://a.example/app/", "/app"],
+    ])("Path がなければ、応答した URL（%s）から %s とする", (url, path) => {
+      expect(stored(url, "sid=1").path).toBe(path);
+    });
+
+    test("失効したものと、別の origin・セッションのものは返さない", () => {
+      const jar = new CookieJar();
+      jar.store("s1", ORIGIN_A, ["old=1; Max-Age=1", "sid=1"], 0);
+      expect(jar.cookies("s1", ORIGIN_A, 1000).map((c) => c.name)).toEqual([
+        "sid",
+      ]);
+      expect(jar.cookies("s1", ORIGIN_B, 0)).toEqual([]);
+      expect(jar.cookies("s2", ORIGIN_A, 0)).toEqual([]);
+    });
+  });
+
+  test("storeMissing は、保持していない名前だけを足す", () => {
+    const jar = new CookieJar();
+    jar.store("s1", ORIGIN_A, ["held=new", "expired=1; Max-Age=1"], 0);
+    jar.storeMissing(
+      "s1",
+      `${ORIGIN_A}/app/page`,
+      ["held=old", "expired=2", "added=1; HttpOnly", "invalid"],
+      1000
+    );
+    expect(jar.cookieHeader("s1", ORIGIN_A, 1000)).toBe(
+      "held=new; expired=2; added=1"
+    );
+    expect(jar.cookies("s1", ORIGIN_A, 1000)[2]).toMatchObject({
+      httpOnly: true,
+      path: "/app",
+    });
+  });
+
+  test("remove は、値が同じものだけを、その origin から取り除く", () => {
+    const jar = new CookieJar();
+    jar.store("s1", ORIGIN_A, ["gone=1", "updated=2", "keep=3"], 0);
+    jar.store("s1", ORIGIN_B, ["gone=1"], 0);
+    jar.remove("s1", ORIGIN_A, [
+      { name: "gone", value: "1" },
+      { name: "updated", value: "1" },
+    ]);
+    jar.remove("unknown", ORIGIN_A, [{ name: "keep", value: "3" }]);
+    expect(jar.cookieHeader("s1", ORIGIN_A, 0)).toBe("updated=2; keep=3");
+    expect(jar.cookieHeader("s1", ORIGIN_B, 0)).toBe("gone=1");
   });
 });

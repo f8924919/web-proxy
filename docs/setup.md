@@ -40,7 +40,14 @@ npm run dev
 
 起動後、ブラウザで [http://localhost:3000](http://localhost:3000) を開くとトップページが表示されます。
 
-> **`next dev` は CLAUDE.md を書き換えない設定にしています。** Next.js 16.3 系の `next dev` は、既定で CLAUDE.md（無ければ AGENTS.md）の末尾に英語の「agent rules」ブロックを書き込み、起動のたびに書き戻します。CLAUDE.md は日本語の運用ルールの正本なので、`next.config.mjs` で `agentRules: false` にして止めています（`tests/next.config.test.ts` が設定を固定）。ブロックの要点は「この版の Next.js は API・規約が学習データと違うことがあるので、コードを書く前に `node_modules/next/dist/docs/` の該当ガイドを読む」です。Next.js の API を使うコードを書くときは、この点を意識してください。
+> **`next dev` が `AGENTS.md` を作らない設定にしています（[#375](https://github.com/f8924919/web-proxy/issues/375)）。** Next.js 16.5.3 の `next dev` は、既定でリポジトリ直下の `AGENTS.md` に、AI エージェント向けの英語のブロックを 2 つ書き込みます（ファイルが無ければ作り、消しても次の起動で書き戻します。`CLAUDE.md` には書きません）。`.gitignore` の対象外でコミットに混ざるため、`next.config.mjs` で両方を止めています（`tests/next.config.test.ts` が設定を固定）。
+>
+> | 設定                               | 止めるブロック                                                                                                                                                                                                                |
+> | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | `agentRules: false`                | agent rules。要点は「この版の Next.js は API・規約が学習データと違うことがあるので、コードを書く前に `node_modules/next/dist/docs/` の該当ガイドを読む」。Next.js の API を使うコードを書くときは、この点を意識してください。 |
+> | `experimental.agentUpgrade: false` | 更新の案内に従うよう求める文。この設定は、導入済みの next に脆弱性があるときに `next dev` / `next build` が出す案内も止めます。next の脆弱性は `npm audit` と Dependabot で確認してください。                                 |
+>
+> 設定を入れると、起動ログの Experiments に `⨯ agentUpgrade` と出ます。無効にしたことの表示で、エラーではありません。
 
 ---
 
@@ -101,8 +108,8 @@ NEXT_PUBLIC_BASE_PATH=/proxy/3000
 | `PROXY_BROWSER_SETTLE_MS`       | `1500`        | 読み込み後に DOM 取得まで待つ追加ミリ秒（JS の落ち着き待ち）                                                                                |
 | `PROXY_BROWSER_MAX_CONCURRENCY` | `2`           | 同時に起動するブラウザ context の上限                                                                                                       |
 | `PROXY_BROWSER_CDP_URL`         | （空）        | 設定すると `chromium.launch()` の代わりに外部ブラウザサービスへ `connectOverCDP` で接続（#71）。空なら自前 Chromium をインプロセス起動      |
-| `PROXY_BROWSER_PROXY_SERVER`    | （空）        | 自前ブラウザの上流プロキシ（例 `http://host:port` / `socks5://host:port`）。residential / クリーン IP を通す（#73）。空なら直アクセス       |
-| `PROXY_BROWSER_PROXY_USERNAME`  | （空）        | 上流プロキシのユーザー名（任意）                                                                                                            |
+| `PROXY_BROWSER_PROXY_SERVER`    | （空）        | 自前ブラウザの上流プロキシ（`http://` / `https://` / `socks5://`）。residential / クリーン IP を通す（#73）。空なら直アクセス（§9.4）       |
+| `PROXY_BROWSER_PROXY_USERNAME`  | （空）        | 上流プロキシのユーザー名（任意・`http` / `https` のみ）                                                                                     |
 | `PROXY_BROWSER_PROXY_PASSWORD`  | （空）        | 上流プロキシのパスワード（任意・シークレット）                                                                                              |
 | `PROXY_USER_AGENT`              | （Chrome UA） | ブラウザ・通常中継の双方でターゲットへ送る既定 User-Agent を上書き                                                                          |
 
@@ -130,11 +137,11 @@ NEXT_PUBLIC_BASE_PATH=/proxy/3000
 
 認証なしオープンプロキシの踏み台・資源枯渇を緩和するサーバー専用 env（`NEXT_PUBLIC_` なし）。仕様は [docs/spec/features/proxy.md §オープンプロキシ乱用対策](spec/features/proxy.md#オープンプロキシ乱用対策133)。
 
-| 環境変数                      | 既定値 | 用途                                                                                                                                                                      |
-| ----------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PROXY_ALLOWED_PORTS`         | （空） | 中継先に許可する**追加ポート**をカンマ区切りで列挙（例 `8080,8443`）。既定の 80 / 443 は常に許可され、これに追加する。`1`〜`65535` の整数以外は無視。許可外ポートは `403` |
-| `PROXY_MAX_CONCURRENT`        | `512`  | **グローバル**同時処理数の上限。超過時は `503` を返す。正の整数以外・未設定は既定値。インスタンスの処理能力に合わせて調整                                                 |
-| `PROXY_MAX_CONCURRENT_PER_IP` | `64`   | **IP 単位**の同時処理数の上限。超過時は `429` を返す。1 ページが並列中継するアセット数を吸収できる値。正の整数以外・未設定は既定値                                        |
+| 環境変数                      | 既定値 | 用途                                                                                                                                                                                                                          |
+| ----------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PROXY_ALLOWED_PORTS`         | （空） | 中継先に許可する**追加ポート**をカンマ区切りで列挙（例 `8080,8443`）。既定の 80 / 443 は常に許可され、これに追加する。`1`〜`65535` の整数以外は無視。許可外ポートは `403`。転送先と、ブラウザティアのページ内の通信にも掛かる |
+| `PROXY_MAX_CONCURRENT`        | `512`  | **グローバル**同時処理数の上限。超過時は `503` を返す。正の整数以外・未設定は既定値。インスタンスの処理能力に合わせて調整                                                                                                     |
+| `PROXY_MAX_CONCURRENT_PER_IP` | `64`   | **IP 単位**の同時処理数の上限。超過時は `429` を返す。1 ページが並列中継するアセット数を吸収できる値。正の整数以外・未設定は既定値                                                                                            |
 
 > **計上範囲**: 同時接続スロットは上流取得〜レスポンス構築までを計上し、ストリーム透過アセットの本文転送中は計上しません。中継先スキームは `http` / `https` のみ許可します（許可外は `403`）。詳細・既知の制約は上記仕様を参照。
 
@@ -245,7 +252,7 @@ git diff --name-only origin/main | xargs npx prettier --check
 
 ### 8.1 セットアップ（初回のみ）
 
-`playwright` は devDependency に含まれるため `npm install` で入りますが、chromium 本体は別途ダウンロードが必要です。
+`playwright` は dependencies に含まれるため `npm install` で入りますが、chromium 本体は別途ダウンロードが必要です。
 
 ```bash
 # chromium 本体 + 実行に必要な OS 依存ライブラリを取得（--with-deps は root/sudo 権限が必要）
@@ -323,6 +330,21 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 
 ---
 
+### 8.5 出口フィルタの検査（実際の Chromium）
+
+```bash
+npm run check:egress
+```
+
+ブラウザティアの自前 Chromium が、すべての通信を[出口フィルタ](arch/proxy.md#srclibproxyegressfilterts)に通していることを確かめます。外部と切り離した網の中に「公開」と「内部」のサーバーを立て、転送・WebSocket・Worker・WebRTC などの経路で、内部と、公開アドレスの許可していないポートに届いた通信を数えます。
+
+- 同じページを、フィルタを外した**対照**でも開きます。対照で届かなければ、その経路は確かめられていないので失敗にします。
+- Linux と Node 22.18 以上、非特権の user namespace（`unshare -rnm`）、`ip` / `mount` / `openssl` コマンドが要ります。CI では動かしません。
+- 続けて、対象サイトの Cookie と Authorization が第三者に届かないことと、取得した Cookie が正しく保管されることも、自前の起動と CDP 接続の両方で確かめます（`scripts/check-browser-credentials.mjs`）。
+- いつ動かすかは [quality.md](quality.md) にあります。
+
+---
+
 ## 9. 本番デプロイ（ブラウザ実行基盤・#71）
 
 ブラウザバック中継（[§5](#ブラウザバック中継browser-backed-fetch任意)）を本番で使う場合のブラウザ実行基盤を定める。`browserFetch` の**インターフェースは不変**で、バックエンドだけを env で差し替える（接合点は `getBrowser()` の 1 関数）。仕様は [spec §ブラウザ実行基盤](spec/features/proxy.md#ブラウザ実行基盤バックエンドの差し替え71)、実装は [arch §ブラウザ実行基盤の差し替え](arch/proxy.md#ブラウザ実行基盤の差し替え純粋関数--getbrowser71)。
@@ -340,6 +362,8 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 
 **決定**: 既定は**自前 Chromium 同梱（コンテナ）**。自己完結・無課金で、コンテナ（VPS/クラウド）デプロイ前提に合致する。**egress IP（[#73](https://github.com/f8924919/web-proxy/issues/73)）やアンチボット突破が要件になったときのみ**、`PROXY_BROWSER_CDP_URL` でクリーン IP を持つ外部 CDP サービスへ切り替える（コード変更不要）。
 
+> **内部への到達の遮断（CDP 接続）**: 外部ブラウザの通信は、本アプリの出口フィルタを通らない。中継したページは、**そのブラウザから見える内部のアドレスへ通信できる**（[仕様 §SSRF（不弱化）](spec/features/proxy.md#ssrf不弱化)）。CDP 対応のブラウザを自前で内部網に置く場合は、そのブラウザの網で、内部とクラウドのメタデータ（`169.254.169.254` など）への通信を必ず遮断する。許可していないポートへの通信も、転送と WebSocket では起きうるので、必要なら同じ網で制限する。
+
 外部サービスは `connectOverCDP` 互換であれば差し替え可能。代表例（採用時に最新の料金・条件を要確認）:
 
 | サービス                     | 接続               | 向き                                                              |
@@ -351,7 +375,9 @@ DEBUG_BROWSER_WAIT_UNTIL=domcontentloaded DEBUG_BROWSER_TIMEOUT_MS=60000 \
 
 ### 9.2 コンテナデプロイ（自前 Chromium）
 
-Playwright は本番でブラウザ中継を使うため **devDependency → dependency へ昇格**済み。コンテナは Chromium と OS 依存を同梱する Playwright 公式イメージ（タグは `package.json` の `playwright` と一致させる）を用いる。リポジトリの `Dockerfile` を使う。
+Playwright は本番でブラウザ中継を使うため **devDependency → dependency へ昇格**済み。コンテナは Chromium と OS 依存を同梱する Playwright 公式イメージ（タグは `package-lock.json` が解決する `playwright` の版と一致させる）を用いる。リポジトリの `Dockerfile` を使う。
+
+> **`playwright` を更新するときは、`Dockerfile` のタグも同じ PR で上げる（[#372](https://github.com/f8924919/web-proxy/issues/372)）。** Playwright は版ごとに決まったリビジョンの Chromium だけを探すため、ずれるとブラウザティアは起動に失敗し、ログに `[proxy/browser-fallback]` を出して通常の中継に戻る。応答は 200 のままなので、画面では気づけない。Dependabot の PR は npm 側しか上げず、`tests/dockerfile.test.ts` が CI で落ちる。その PR の枝でタグを直し、イメージをビルドして、`PROXY_BROWSER_MODE=on` で `[proxy/browser-fallback]` が出ないことを確かめる。イメージの Node の版も一緒に変わる（v1.65.2-noble は Node 26）。
 
 ```bash
 docker build -t web-proxy .
@@ -383,6 +409,8 @@ docker run -p 3000:3000 \
 | 外部ブラウザサービス（CDP） | `PROXY_BROWSER_CDP_URL`（§9.1）                     | IP プール・stealth ごと外部へ委譲。Bright Data 等は residential IP 内蔵 |
 
 - residential プロキシ例: Bright Data / Oxylabs / Smartproxy 等（帯域/IP 数課金）。データセンタープロキシは安価だが bot 判定で弾かれやすく、Google 等には residential が要る。
+- 上流プロキシは `http://` / `https://` / `socks5://` を指定できる。認証は `http` / `https` だけで、`socks4://` は使えない。`https://` の上流の証明書は Node が検証するため、独自の CA を使う場合は `NODE_EXTRA_CA_CERTS` で渡す。
+- **上流プロキシを足しても、内部への到達の遮断は強くならない。** 宛先の検査は本アプリの出口フィルタが行い、上流はホスト名を解決し直す。内部網に届く場所に上流を置く場合は、上流の側でも内部宛てを拒否する。
 - どちらも**規約・法令順守はデプロイ運用者の責任**。対象サイトの利用規約、residential プロキシ事業者の利用規約・取得元 IP の正当性を確認すること。
 
 #### stealth（ヘッドレス検出回避・組み込み軽量）
