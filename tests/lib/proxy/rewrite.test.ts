@@ -1336,10 +1336,10 @@ describe("rewriteCss", () => {
     expect(rewriteCss(`url(${url})`, BASE)).toBe(`url("${asset(url)}")`);
   });
 
-  test.each([`url(data:,%)`, `url("data:,%")`, `url('data:,%')`])(
-    "本文の上限に近い data: URL でも例外にならない: %s（#391）",
-    (form) => {
-      const css = form.replace("%", "A".repeat(9_500_000));
+  test.each([``, `"`, `'`])(
+    "本文の上限に近い data: URL でも例外にならない（引用符: %s・#391）",
+    (quote) => {
+      const css = `url(${quote}data:,${"A".repeat(9_500_000)}${quote})`;
       expect(rewriteCss(css, BASE) === css).toBe(true);
     }
   );
