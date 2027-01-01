@@ -7,15 +7,17 @@ import {
 } from "@/lib/proxy/isolation";
 import {
   proxyAuthConfigFromEnv,
-  tokensMatch,
   buildAuthCookie,
   safeRedirectPath,
   unlockHtml,
 } from "@/lib/proxy/auth";
+import { verifyTokens } from "@/lib/proxy/authGuard";
+import { readForm } from "@/lib/proxy/formBody";
 
 // 共有トークン認証（#148）の解錠ルート。browseGuards が返す 401 解錠ページのフォーム
 // （POST {BASE_PATH}/unlock）を受け、トークンを定数時間比較で検証する。一致すれば HttpOnly
-// Cookie を発行して元の閲覧 URL へ 303 リダイレクトし、不一致なら 401 でフォームを再表示する。
+// Cookie を発行して元の閲覧 URL へ 303 リダイレクトし、不一致なら 401、誤りが続けば 429 で
+// フォームを再表示する。
 // SW / 横取りシムが本ルートを /api/proxy へ書き換えないよう、isProxyOwnPath / public/sw.js に
 // /unlock を自前ルートとして登録している。
 // 仕様: docs/spec/features/proxy.md §認証 / 接続元許可制（任意・#148）
@@ -42,7 +44,10 @@ function redirectToHome(req: NextRequest, redirect: string): Response | null {
 
 export async function POST(req: NextRequest): Promise<Response> {
   const config = proxyAuthConfigFromEnv();
-  const form = await req.formData().catch(() => null);
+  const form = await readForm(req);
+  if (form === "too-large") {
+    return new Response("Payload Too Large", { status: 413 });
+  }
   const redirectRaw =
     typeof form?.get("redirect") === "string"
       ? (form.get("redirect") as string)
@@ -60,15 +65,16 @@ export async function POST(req: NextRequest): Promise<Response> {
       ? (form.get("token") as string)
       : null;
 
-  if (tokensMatch(token, config.token)) {
+  const auth = verifyTokens("form", token ? [token] : [], req.headers, config);
+  if (auth === "ok") {
     return redirectResponse(
       redirect,
       buildAuthCookie(config.token, BASE_PATH, isolationConfigFromEnv()?.domain)
     );
   }
 
-  return new Response(unlockHtml(redirect, BASE_PATH, { error: true }), {
-    status: 401,
+  return new Response(unlockHtml(redirect, BASE_PATH, { error: auth }), {
+    status: auth === "limited" ? 429 : 401,
     headers: htmlUiHeaders(),
   });
 }

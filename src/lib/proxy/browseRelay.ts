@@ -44,13 +44,8 @@ import {
 } from "@/lib/proxy/concurrency";
 import { navigationLoopGuard, loopGuidanceHtml } from "@/lib/proxy/loopGuard";
 import { getClientIp } from "@/lib/proxy/clientIp";
-import {
-  proxyAuthConfigFromEnv,
-  isAuthorized,
-  safeRedirectPath,
-  unlockHtml,
-  AUTH_HEADER_NAME,
-} from "@/lib/proxy/auth";
+import { safeRedirectPath, unlockHtml } from "@/lib/proxy/auth";
+import { authorizeRelay } from "@/lib/proxy/authGuard";
 import { logError } from "@/lib/logger";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
@@ -223,14 +218,11 @@ export function browseGuards(req: NextRequest, parsed: URL): Response | null {
   // 任意の共有トークン認証（#148）。有効（PROXY_AUTH_TOKEN 設定時）かつ未認証なら、
   // レート制限等を消費する前にトークン入力フォーム付き 401 を返す。redirect は元の閲覧 URL
   // （アプリ相対・BASE_PATH なし）。解錠後に /unlock がここへ 303 で戻す。
-  const authConfig = proxyAuthConfigFromEnv();
-  if (
-    !isAuthorized(
-      req.headers.get(AUTH_HEADER_NAME),
-      req.headers.get("cookie"),
-      authConfig
-    )
-  ) {
+  const auth = authorizeRelay(req.headers);
+  if (auth === "limited") {
+    return new Response("Too Many Requests", { status: 429 });
+  }
+  if (auth === "denied") {
     const redirectTo = safeRedirectPath(
       req.nextUrl.pathname + req.nextUrl.search,
       BASE_PATH

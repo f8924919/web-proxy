@@ -7,7 +7,6 @@ import {
   tokensMatch,
   parseCookieValue,
   presentedTokens,
-  isAuthorized,
   buildAuthCookie,
   safeRedirectPath,
   unlockHtml,
@@ -90,44 +89,6 @@ describe("presentedTokens（ヘッダー優先・Cookie フォールバック）
   });
 });
 
-describe("isAuthorized", () => {
-  test("config が null（無効）なら常に true", () => {
-    expect(isAuthorized(null, null, null)).toBe(true);
-    expect(isAuthorized("anything", null, null)).toBe(true);
-  });
-
-  test("有効時はヘッダー一致で true", () => {
-    expect(isAuthorized("tok", null, { token: "tok" })).toBe(true);
-  });
-
-  test("有効時は Cookie 一致で true", () => {
-    expect(
-      isAuthorized(null, `${AUTH_COOKIE_NAME}=tok`, { token: "tok" })
-    ).toBe(true);
-  });
-
-  test.each([
-    ["正しい値が後", "old; __pxy_auth=tok", true],
-    ["正しい値が先", "tok; __pxy_auth=old", true],
-    ["どれも違う", "old; __pxy_auth=older", false],
-  ])("同名の Cookie が並んで届く（%s。#156）", (_label, values, expected) => {
-    expect(
-      isAuthorized(null, `${AUTH_COOKIE_NAME}=${values}`, { token: "tok" })
-    ).toBe(expected);
-  });
-
-  test("誤ったヘッダーを、正しい Cookie で補わない", () => {
-    expect(
-      isAuthorized("bad", `${AUTH_COOKIE_NAME}=tok`, { token: "tok" })
-    ).toBe(false);
-  });
-
-  test("有効時に不一致・未提示なら false", () => {
-    expect(isAuthorized("bad", null, { token: "tok" })).toBe(false);
-    expect(isAuthorized(null, null, { token: "tok" })).toBe(false);
-  });
-});
-
 describe("buildAuthCookie", () => {
   test("HttpOnly / SameSite=Lax / Path を含む", () => {
     const c = buildAuthCookie("tok", "");
@@ -182,7 +143,10 @@ describe("unlockHtml", () => {
   });
 
   test("error 指定でエラーメッセージを表示", () => {
-    expect(unlockHtml("/", "", { error: true })).toMatch(/トークン/);
-    expect(unlockHtml("/", "", { error: true })).not.toBe(unlockHtml("/", ""));
+    expect(unlockHtml("/", "", { error: "denied" })).toMatch(
+      /正しくありません/
+    );
+    expect(unlockHtml("/", "", { error: "limited" })).toMatch(/試行回数/);
+    expect(unlockHtml("/", "")).not.toMatch(/正しくありません|試行回数/);
   });
 });

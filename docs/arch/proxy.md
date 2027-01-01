@@ -36,6 +36,8 @@ src/
 │       ├── isolation.ts      # サブドメインによる origin 分離（割り当て・要求元の判定・応答ヘッダー。#156）
 │       ├── clientIp.ts       # クライアント IP 解決（レート制限のキー）
 │       ├── rateLimit.ts      # インメモリ レート制限（ページ/アセット別バケット）
+│       ├── authGuard.ts      # 共有トークンの検証と、誤りの回数制限
+│       ├── formBody.ts       # /unlock の本文の読み取り（大きさの上限）
 │       ├── targetPolicy.ts   # 中継対象スキーム・ポート制限（オープンプロキシ乱用対策・#133）
 │       ├── concurrency.ts    # 同時接続数の制限（グローバル/IP 単位・#133）
 │       ├── loopGuard.ts      # ナビゲーションループ検出（enablejs 自己再ナビ対策）
@@ -1099,24 +1101,38 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 - **`tokensMatch(presented: string | null, expected: string): boolean`**: タイミング攻撃を避ける**定数時間比較**。長さが違っても早期 return せず全長を走査する。`presented` が `null` なら `false`。
 - **`parseCookieValue(cookieHeader: string | null, name: string): string | null`**: `Cookie` ヘッダー値から指定名の Cookie を取り出す純粋関数。
 - **`presentedTokens(headerValue: string | null, cookieHeader: string | null): string[]`**: 提示トークンの候補を返す。`X-Proxy-Token` ヘッダーがあればそれだけ、無ければ `__pxy_auth` Cookie の値すべて。`Domain` や `Path` の違う同名の Cookie は並んで届くため、先頭だけを見ると、分離モードの切り替え前に発行したものなどが先に来たとき、解錠しても通らなくなる（#156）。
-- **`isAuthorized(headerValue, cookieHeader, config): boolean`**: `config` が `null`（無効）なら常に `true`。有効なら `presentedTokens(...)` のどれかが `tokensMatch` で一致するか。
 
 ### 解錠 UI・Cookie・リダイレクト（純粋関数）
 
 - **`buildAuthCookie(token: string, basePath: string, domain?: string): string`**: 分離モードでは `domain` を渡し、`Domain` と `Secure` を付ける。それ以外は `__pxy_auth=<token>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる。`Secure` は TLS 終端構成（アプリは http で受ける）を壊さないため付けない（トランスポート層の責務）。
 - **`safeRedirectPath(raw: string | null, basePath: string): string`**: 解錠後の戻り先を検証する純粋関数。`/` 始まりかつ `//`（プロトコル相対）でないアプリ相対パスのみ通し、それ以外は `${basePath || ""}/` へフォールバック（オープンリダイレクト防止）。
-- **`unlockHtml(redirectTo: string, basePath: string, opts?: { error?: boolean }): string`**: トークン入力フォーム付き 401 ページ。フォームは `POST {basePath}/unlock`（ブラウザ送信 URL のため `BASE_PATH` を前置）、隠しフィールドに `redirect`（アプリ相対・`BASE_PATH` なし）を持つ。`opts.error` で不一致メッセージを表示。
+- **`unlockHtml(redirectTo: string, basePath: string, opts?: { error?: "denied" | "limited" }): string`**: トークン入力フォーム付き 401 ページ。フォームは `POST {basePath}/unlock`（ブラウザ送信 URL のため `BASE_PATH` を前置）、隠しフィールドに `redirect`（アプリ相対・`BASE_PATH` なし）を持つ。`opts.error` で、不一致か回数の超過のメッセージを表示。
 
 ### 配線
 
-- **`browseGuards`（`browseRelay.ts`）**: 先頭でレート制限より前に認証を検査し、未認証なら `unlockHtml` を `401`（`htmlUiHeaders` で `X-Frame-Options: DENY`）で返す。`redirect` は `req.nextUrl.pathname + search`（アプリ相対）。
-- **`relayAsset`（`relayAsset.ts`）**: 入口で未認証なら `401`（プレーン）。レート制限・同時接続スロットを消費する前に弾く。
-- **`/unlock`（`src/app/unlock/route.ts`）**: `POST` は `token` / `redirect` を読み、`tokensMatch` で検証。一致なら `Set-Cookie: buildAuthCookie(...)` 付きで `safeRedirectPath(redirect)`（`BASE_PATH` なしのアプリ相対 Location。リバースプロキシが prefix を再付加するため。#74）へ `303`。不一致は `unlockHtml(..., { error: true })` を `401`。`GET` は手動解錠用にフォーム（`200`）を返す。認証無効時はホームへ `303`。
+- **`browseGuards`（`browseRelay.ts`）**: 先頭でレート制限より前に認証を検査し（`authorizeRelay`）、誤りの回数の超過なら `429`、未認証なら `unlockHtml` を `401`（`htmlUiHeaders` で `X-Frame-Options: DENY`）で返す。`redirect` は `req.nextUrl.pathname + search`（アプリ相対）。
+- **`relayAsset`（`relayAsset.ts`）**: 入口で未認証なら `401`（プレーン）、誤りの回数の超過なら `429`。レート制限・同時接続スロットを消費する前に弾く。
+- **`/unlock`（`src/app/unlock/route.ts`）**: `POST` は `readForm` で `token` / `redirect` を読み（上限超過は `413`）、`verifyTokens` で検証。一致なら `Set-Cookie: buildAuthCookie(...)` 付きで `safeRedirectPath(redirect)`（`BASE_PATH` なしのアプリ相対 Location。リバースプロキシが prefix を再付加するため。#74）へ `303`。不一致は `unlockHtml(..., { error })` を `401`、回数の超過は `429`。`GET` は手動解錠用にフォーム（`200`）を返す。認証無効時はホームへ `303`。
 - **SW / 横取りシム carve-out**: `isProxyOwnPath`（`injectedHelpers.ts`）と `public/sw.js` の対の関数に `/unlock` を自前ルートとして追加し、フォーム POST が `/api/proxy` へ書き換えられないようにする。
 
 ### 制約
 
-- 単一の共有トークン（利用者識別・個別失効なし）。トークンは Cookie 値・ヘッダーに平文で載るため TLS 終端必須。インメモリ状態を持たないため複数インスタンスでも同一トークンで一貫動作する。
+- 単一の共有トークン（利用者識別・個別失効なし）。トークンは Cookie 値・ヘッダーに平文で載るため TLS 終端必須。解錠の状態はサーバーに持たないため、複数インスタンスでも同一トークンで一貫動作する（誤りの回数は、インスタンスごとに数える）。
+
+---
+
+## `src/lib/proxy/authGuard.ts`（トークンの検証と、誤りの回数制限）
+
+**役割**: 提示されたトークンを `tokensMatch` で確かめ、誤りが続いたら照合せずに断る。トークンを確かめる経路は、総当たりの抜け道を作らないよう、`tokensMatch` を直接呼ばずにここを通す。仕様は [機能仕様 §トークンの誤りの回数制限](../spec/features/proxy.md#トークンの誤りの回数制限)。
+
+- **`authorizeRelay(headers): "ok" | "denied" | "limited"`**: `browseGuards` / `relayAsset` が使う。認証が無効なら常に `"ok"`。`presentedTokens(...)` のどれかが一致すれば通す。
+- **`verifyTokens(channel, tokens, headers, config)`**: `/unlock` も使う共通部。キーは `channel`（`form` / `header` / `cookie`）と `getClientIp` の値。`PROXY_TRUSTED_IP_HEADER` が未設定なら回数を数えない。
+- **`WrongTokenLimiter`**: キーごとに、誤った値の SHA-256 と最初に誤った時刻を持つ。1 つの要求で複数の値を試せるため、**比較の前に**、まだ数えていない値をすべて足して上限と比べる。比較の後に数えると、同名の Cookie を並べた 1 回の要求で、上限を超える数を試せてしまう。キーの eviction は `RateLimiter` と同じ方針。
+- `RateLimiter` を使わないのは、数える単位が要求の回数ではなく異なる値の数で、成功を数えないため。
+
+## `src/lib/proxy/formBody.ts`（`/unlock` の本文の読み取り）
+
+**役割**: `readForm(req)` が、大きさ（64 KiB）と読み取りの回数（1024 回）を制限してフォームを読む。超えたら `"too-large"`、フォームとして解釈できなければ `null`。`Content-Length` が上限を超えていれば、本文を読まずに断る。`req.formData()` は、認証していない相手の本文も全量メモリに載せるため使わない。
 
 ---
 

@@ -3,7 +3,8 @@
 // オープンプロキシを制限環境で運用したい場合に限り有効化できる、任意の共有トークン認証。
 // PROXY_AUTH_TOKEN を設定したときのみ全中継経路（/browse・/api/proxy）で認証を要求する。
 // 未設定・空白のみは無効（オープン）で後方互換。本モジュールは純粋関数で構成し、NextRequest
-// 依存のグルーは呼び出し側（browseGuards / relayAsset / /unlock ルート）に置く。
+// 依存のグルーは呼び出し側（browseGuards / relayAsset / /unlock ルート）に置く。トークンの照合は、
+// 誤りの回数を制限する authGuard.ts を通す。
 
 // トークン受け渡しに使う Cookie 名・ヘッダー名。__pxy_auth はプロキシ自身の Cookie で、
 // 往路はブラウザの Cookie を一切上流へ転送しない（jar から復元する。cookieJar.ts・#151 Phase 1）
@@ -80,19 +81,6 @@ export function presentedTokens(
   return parseCookieValues(cookieHeader, AUTH_COOKIE_NAME).filter(Boolean);
 }
 
-// 認証可否を判定する純粋関数。config が null（無効）なら常に true。有効なら提示トークンの
-// どれかが config.token と一致するかを、定数時間比較で確かめる。
-export function isAuthorized(
-  headerValue: string | null,
-  cookieHeader: string | null,
-  config: ProxyAuthConfig | null
-): boolean {
-  if (config === null) return true;
-  return presentedTokens(headerValue, cookieHeader).some((token) =>
-    tokensMatch(token, config.token)
-  );
-}
-
 // 認証 Cookie の Set-Cookie 値を組み立てる純粋関数。HttpOnly / SameSite=Lax を付け、
 // Path は BASE_PATH（あれば）にスコープする。Secure は TLS 終端構成（アプリは http で
 // 受ける）を壊さないため付けない（盗聴対策はトランスポート層の責務）。
@@ -130,17 +118,22 @@ function escapeAttr(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+const UNLOCK_ERRORS = {
+  denied: "トークンが正しくありません。",
+  limited: "試行回数が多すぎます。1 分ほど待ってから、もう一度お試しください。",
+};
+
 // トークン入力フォーム付きの解錠ページ HTML を組み立てる純粋関数。フォームは
 // POST {basePath}/unlock（ブラウザ送信 URL のため BASE_PATH を前置）、隠しフィールドに
-// redirect（アプリ相対・BASE_PATH なし）を持つ。opts.error で不一致メッセージを表示する。
+// redirect（アプリ相対・BASE_PATH なし）を持つ。opts.error で、不一致か回数の超過を表示する。
 export function unlockHtml(
   redirectTo: string,
   basePath: string,
-  opts: { error?: boolean } = {}
+  opts: { error?: "denied" | "limited" } = {}
 ): string {
   const action = `${basePath || ""}/unlock`;
   const errorBlock = opts.error
-    ? `<p style="color:#c00">トークンが正しくありません。</p>`
+    ? `<p style="color:#c00">${UNLOCK_ERRORS[opts.error]}</p>`
     : "";
   return `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

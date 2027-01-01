@@ -155,6 +155,8 @@ NEXT_PUBLIC_BASE_PATH=/proxy/3000
 | `PROXY_AUTH_TOKEN` | （空） | 設定すると全中継経路（`/browse`・`/api/proxy`）で共有トークン認証を要求する。未設定・空白のみは無効（オープン）。利用者は 401 解錠ページでトークンを入力（`HttpOnly` Cookie を発行）するか、`X-Proxy-Token` ヘッダーで提示する |
 
 > **TLS 必須**: トークンは Cookie 値・`X-Proxy-Token` ヘッダーに平文で載ります。盗聴を防ぐため、有効化する場合は前段で必ず TLS 終端してください。単一の共有トークンであり利用者ごとの識別・失効はできません（詳細・既知の制約は上記仕様を参照）。
+>
+> **トークンには長い乱数を使う**（例: `openssl rand -hex 32`）。誤ったトークンの回数制限は、`PROXY_TRUSTED_IP_HEADER` を設定したときだけ働きます（[仕様](spec/features/proxy.md#トークンの誤りの回数制限)）。
 
 ### サブドメインによる origin 分離（任意）
 
