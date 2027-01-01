@@ -151,3 +151,34 @@ describe("relayAsset のステータス写像（② 本文展開の catch）", (
     expect(res.status).toBe(413);
   });
 });
+
+// 仕様: docs/spec/features/proxy.md §非 GET 中継のリクエストヘッダー転送
+test.each(["GET", "POST", "PUT", "PATCH", "DELETE"])(
+  "%s の中継で、トークンと利用者の IP を proxyFetch に渡さない（#388）",
+  async (method) => {
+    mockProxyFetch.mockResolvedValue({
+      response: new Response("ok"),
+      finalUrl: TARGET,
+    });
+    const ip = `203.0.113.${++ipSeq}`;
+    await relayAsset(
+      new NextRequest(
+        "https://proxy.example/api/proxy/https/example.com/a.css",
+        {
+          method,
+          headers: {
+            [TRUSTED_HEADER]: ip,
+            "X-Proxy-Token": "secret",
+            "CF-Connecting-IP": ip,
+            "X-CSRF-Token": "keep",
+          },
+        }
+      ),
+      TARGET
+    );
+    expect(mockProxyFetch).toHaveBeenCalledTimes(1);
+    expect(mockProxyFetch.mock.calls[0][1]?.headers).toEqual(
+      method === "GET" ? {} : { "x-csrf-token": "keep" }
+    );
+  }
+);

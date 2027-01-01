@@ -877,11 +877,11 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 
 ターゲットへ転送する認証ヘッダーを組み立てる純粋関数。`Cookie` はブラウザ受信分を一切使わず、呼び出し側が `cookieJar.cookieHeader(sessionId, targetOrigin)` で復元した `jarCookie`（空なら付けない）を載せる。`Authorization` は受信 `Headers` から取り、`authorizationAllowed(incoming, targetOrigin)`（中継元 `Referer` 由来オリジンと `targetOrigin` の完全一致判定）が真のときのみ転送する（#136）。`GET` 中継（`/browse` GET / `/api/proxy` GET）が `proxyFetch` の `options.headers` へ渡す（`/browse` POST は `content-type` も併せて渡す）。全ヘッダー素通しは避け、転送対象を明示的に限定する。
 
-### `relayRequestHeaders(incoming, targetOrigin, jarCookie)`
+### `relayRequestHeaders(incoming, targetOrigin, jarCookie, clientIpConfig?)`
 
 > 関連仕様: [プロキシ機能仕様 §CORS プリフライト対応](../spec/features/proxy.md#cors-プリフライト対応)
 
-SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエストヘッダーを**拒否リスト方式**で広めに転送する純粋関数。hop-by-hop・インフラ系（`host` / `connection` / `content-length` / `transfer-encoding` / `keep-alive` / `te` / `upgrade` / `accept-encoding`）に加え、プロキシ自身の文脈を漏らす `origin` / `referer`、ブラウザの `cookie`（プロキシ自身の `__pxy_sid` / `__pxy_auth` を上流へ漏らさないため）を除外し（#27）、さらに経路情報を漏らす `x-forwarded-host` / `x-forwarded-for` / `x-forwarded-proto` / `x-forwarded-port` / `forwarded` / `x-real-ip` を除外する（Next.js／リバースプロキシが受信リクエストへ自動付与し、転送すると上流のホスト検証で 403 になる。#198）。`Content-Type` / `Authorization` / `X-*` 等のカスタムヘッダーは残す。`X-CSRF-Token` などカスタムヘッダー依存の API を動かすため、許可リスト（`forwardableRequestHeaders`）より広く取る。転送する `Cookie` は呼び出し側が jar から復元した `jarCookie`（空なら付けない）。`Authorization` はサーバー側のスコープ機構が無いため、`authorizationAllowed(incoming, targetOrigin)`（中継元 `Referer` 由来オリジンと `targetOrigin` の完全一致判定）が真のときのみ転送する（#136）。
+SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエストヘッダーを**拒否リスト方式**で広めに転送する純粋関数。hop-by-hop・インフラ系（`host` / `connection` / `content-length` / `transfer-encoding` / `keep-alive` / `te` / `upgrade` / `accept-encoding`）に加え、プロキシ自身の文脈を漏らす `origin` / `referer`、ブラウザの `cookie`（プロキシ自身の `__pxy_sid` / `__pxy_auth` を上流へ漏らさないため）を除外し（#27）、さらに経路情報を漏らす `x-forwarded-*` / `forwarded` などを除外する（Next.js／リバースプロキシが受信リクエストへ自動付与し、転送すると上流のホスト検証で 403 になる。#198）。`X-Proxy-Token` と、前段が付ける利用者の IP・身元も除外する（#388。一覧は仕様 §非 GET 中継のリクエストヘッダー転送）。`x-forwarded-` と `cf-` は種類が多いので接頭辞で除く。`PROXY_TRUSTED_IP_HEADER` の名前は `clientIpConfigFromEnv()` から取る。`Content-Type` / `Authorization` / `X-*` 等のカスタムヘッダーは残す。`X-CSRF-Token` などカスタムヘッダー依存の API を動かすため、許可リスト（`forwardableRequestHeaders`）より広く取る。転送する `Cookie` は呼び出し側が jar から復元した `jarCookie`（空なら付けない）。`Authorization` はサーバー側のスコープ機構が無いため、`authorizationAllowed(incoming, targetOrigin)`（中継元 `Referer` 由来オリジンと `targetOrigin` の完全一致判定）が真のときのみ転送する（#136）。
 
 ### `allowedCorsOrigin(origin, host)`
 
