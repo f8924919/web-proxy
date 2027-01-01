@@ -43,8 +43,9 @@ test("document.cookie と cookieStore への書き込みに効き、読み取り
     "https://b.example/",
     isolationConfigFromEnv({ PROXY_ISOLATION_ORIGIN: "https://proxy.example" })
   );
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
-    .map((m) => m[1])
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const script = [...doc.querySelectorAll("script")]
+    .map((el) => el.textContent!)
     .find((code) => code.includes("CookieStore"))!;
   eval(script);
 
