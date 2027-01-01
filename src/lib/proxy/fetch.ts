@@ -277,6 +277,8 @@ export interface ProxyRequestOptions {
   body?: BodyInit | ReadableStream | null;
   /** 転送する追加リクエストヘッダー（例: Content-Type）。既定ヘッダーへ上書き結合する。 */
   headers?: Record<string, string>;
+  /** 別の origin への転送を追わず、転送先を ProxyFetchResult.redirect で返す（分離モード・#156）。 */
+  stopAtCrossOrigin?: boolean;
 }
 
 // fetch の RequestInit は型定義上 duplex を持たないため拡張する
@@ -532,6 +534,25 @@ export interface ProxyFetchResult {
   response: Response;
   /** リダイレクト追従後の最終 URL（rewrite の baseUrl に用いる。#42）。 */
   finalUrl: string;
+  /**
+   * stopAtCrossOrigin で追従を止めたときの転送先。response はその 3xx 応答で、status は
+   * ブラウザに同じ転送をさせるためのもの。
+   */
+  redirect?: { url: string; status: number };
+}
+
+// 止めた転送をブラウザへ渡すときのステータス（純粋関数）。転送先はセッションで変わりうるため、
+// 恒久的なもの（301 / 308）は一時的なものに替える。ここまでの転送で POST が GET に変わっていたら
+// 303 にする。ブラウザから見た要求は POST のままなので、307 を返すと本文が別の origin へ渡る。
+export function handoverRedirectStatus(
+  status: number,
+  originalMethod: string,
+  currentMethod: string
+): number {
+  if (originalMethod.toUpperCase() !== currentMethod.toUpperCase()) return 303;
+  if (status === 301) return 302;
+  if (status === 308) return 307;
+  return status;
 }
 
 // ボディが複数回送出可能（リダイレクト追従で再送できる）か判定する。
@@ -549,7 +570,8 @@ export async function proxyFetch(
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
 
   let currentUrl = url;
-  let method = init.method ?? "GET";
+  const originalMethod = init.method ?? "GET";
+  let method = originalMethod;
   let headers = init.headers as Record<string, string>;
   let body = init.body;
   let duplex = init.duplex;
@@ -594,6 +616,20 @@ export async function proxyFetch(
     const nextUrl = resolveRedirectTarget(location, currentUrl);
     // Location が解決できなければ追従せず 3xx をそのまま返す。
     if (!nextUrl) return { response: res, finalUrl: currentUrl };
+
+    // http(s) 以外は、下の追従に任せて宛先検査で拒否する。
+    if (
+      options?.stopAtCrossOrigin &&
+      /^https?:/.test(nextUrl) &&
+      !sameOrigin(currentUrl, nextUrl)
+    ) {
+      const status = handoverRedirectStatus(res.status, originalMethod, method);
+      return {
+        response: res,
+        finalUrl: currentUrl,
+        redirect: { url: nextUrl, status },
+      };
+    }
 
     // 別オリジンへ追従する場合は認証情報を落とす（漏えい防止）。
     if (!sameOrigin(url, nextUrl)) {

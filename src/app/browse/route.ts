@@ -1,14 +1,14 @@
 import { NextRequest } from "next/server";
 import { forwardableRequestHeaders, htmlUiHeaders } from "@/lib/proxy/headers";
 import { noUrlBrowseHtml } from "@/lib/proxy/rewrite";
-import { buildBrowsePath } from "@/lib/proxy/browsePath";
 import {
   relayBrowse,
   browseGuards,
+  browseRedirect,
+  browseSession,
   htmlResponse,
 } from "@/lib/proxy/browseRelay";
 import { getClientIp } from "@/lib/proxy/clientIp";
-import { resolveSession, cookieJar } from "@/lib/proxy/cookieJar";
 
 // 後方互換ルート（?url= クエリ方式）。パス反映ナビ形式（/browse/<scheme>/<host>/<path>・#115）が
 // 正本だが、外部リンク・ブックマーク・アドレスバー入力経由の ?url= も受理する。
@@ -46,10 +46,8 @@ export function GET(req: NextRequest) {
   // ため、BASE_PATH を含めると二重（/proxy/3000/proxy/3000/…）になる（#74/#55 と同じ理由。
   // <a href> 等のブラウザ送信 URL は逆に BASE_PATH が必要で、buildBrowsePath は BASE_PATH 付きで
   // 組み立てる）。BASE_PATH 無し環境では Location はそのまま機能する。
-  return new Response(null, {
-    status: 307,
-    headers: { Location: buildBrowsePath(parsed.href, "") },
-  });
+  // 分離モードでは、中継先に割り当てたサブドメインの絶対 URL になる（#156）。
+  return browseRedirect(parsed.href, 307);
 }
 
 // フォーム POST 送信の中継。リクエストの method / body / Content-Type をターゲットへ転送する。
@@ -75,8 +73,7 @@ export async function POST(req: NextRequest) {
 
   // Cookie / Authorization に加え、Content-Type を転送して
   // urlencoded / multipart の境界情報を維持する。Cookie は jar から復元する（#151 Phase 1）。
-  const session = resolveSession(req.headers.get("cookie"));
-  const jarCookie = cookieJar.cookieHeader(session.id, parsed.origin);
+  const { session, jarCookie } = browseSession(req, parsed.origin);
   const headers: Record<string, string> = forwardableRequestHeaders(
     req.headers,
     parsed.origin,

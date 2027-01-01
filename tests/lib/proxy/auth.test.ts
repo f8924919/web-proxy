@@ -6,7 +6,7 @@ import {
   proxyAuthConfigFromEnv,
   tokensMatch,
   parseCookieValue,
-  presentedToken,
+  presentedTokens,
   isAuthorized,
   buildAuthCookie,
   safeRedirectPath,
@@ -75,18 +75,18 @@ describe("parseCookieValue", () => {
   });
 });
 
-describe("presentedToken（ヘッダー優先・Cookie フォールバック）", () => {
+describe("presentedTokens（ヘッダー優先・Cookie フォールバック）", () => {
   test("ヘッダーがあればヘッダーを優先", () => {
-    expect(presentedToken("hdr", `${AUTH_COOKIE_NAME}=cke`)).toBe("hdr");
+    expect(presentedTokens("hdr", `${AUTH_COOKIE_NAME}=cke`)).toEqual(["hdr"]);
   });
 
   test("ヘッダー無しなら Cookie", () => {
-    expect(presentedToken(null, `${AUTH_COOKIE_NAME}=cke`)).toBe("cke");
+    expect(presentedTokens(null, `${AUTH_COOKIE_NAME}=cke`)).toEqual(["cke"]);
   });
 
-  test("どちらも無ければ null", () => {
-    expect(presentedToken(null, null)).toBeNull();
-    expect(presentedToken("", "a=1")).toBeNull();
+  test("どちらも無ければ空", () => {
+    expect(presentedTokens(null, null)).toEqual([]);
+    expect(presentedTokens("", "a=1")).toEqual([]);
   });
 });
 
@@ -104,6 +104,22 @@ describe("isAuthorized", () => {
     expect(
       isAuthorized(null, `${AUTH_COOKIE_NAME}=tok`, { token: "tok" })
     ).toBe(true);
+  });
+
+  test.each([
+    ["正しい値が後", "old; __pxy_auth=tok", true],
+    ["正しい値が先", "tok; __pxy_auth=old", true],
+    ["どれも違う", "old; __pxy_auth=older", false],
+  ])("同名の Cookie が並んで届く（%s。#156）", (_label, values, expected) => {
+    expect(
+      isAuthorized(null, `${AUTH_COOKIE_NAME}=${values}`, { token: "tok" })
+    ).toBe(expected);
+  });
+
+  test("誤ったヘッダーを、正しい Cookie で補わない", () => {
+    expect(
+      isAuthorized("bad", `${AUTH_COOKIE_NAME}=tok`, { token: "tok" })
+    ).toBe(false);
   });
 
   test("有効時に不一致・未提示なら false", () => {

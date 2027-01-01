@@ -12,6 +12,9 @@ import { parseCookieValue } from "./auth";
 // jar を引くためのセッション ID Cookie 名。廃止した旧スコープ接頭辞 "__pxy." とも
 // 認証 cookie "__pxy_auth"（auth.ts）とも非衝突。
 export const SESSION_COOKIE_NAME = "__pxy_sid";
+// 分離モード（isolation.ts）での名前。__Host- により、ほかのサブドメインの JS が Domain 付きの
+// Cookie で値を差し替える（セッション固定）ことをブラウザが拒む。
+export const ISOLATED_SESSION_COOKIE_NAME = "__Host-pxy_sid";
 
 // セッションの最終アクセスからの生存期間。これを過ぎたセッションは GC で回収する。
 const SESSION_TTL_MS = 30 * 60 * 1000;
@@ -25,6 +28,8 @@ const GC_INTERVAL_MS = 60 * 1000;
 export interface SessionRef {
   id: string;
   isNew: boolean;
+  // 分離モードのセッション（サブドメインごとに別）。
+  isolated?: boolean;
 }
 
 // 不透明なセッション ID を生成する。
@@ -37,8 +42,13 @@ export function newSessionId(): string {
 // TLS 終端構成（アプリは http で受ける）を壊さないため付けない。
 export function buildSessionCookie(
   sessionId: string,
-  basePath: string
+  basePath: string,
+  isolated = false
 ): string {
+  // __Host- は Secure と Path=/ を要し、Domain を許さない。
+  if (isolated) {
+    return `${ISOLATED_SESSION_COOKIE_NAME}=${sessionId}; Secure; HttpOnly; SameSite=Lax; Path=/`;
+  }
   const path = basePath || "/";
   return `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=${path}`;
 }
@@ -46,10 +56,16 @@ export function buildSessionCookie(
 // 受信 Cookie から __pxy_sid を読み、既存なら { id, isNew:false }、無ければ新規セッションを
 // { id, isNew:true } で返す。isNew のときだけ呼び出し側がレスポンスへ buildSessionCookie を
 // Set-Cookie する。
-export function resolveSession(cookieHeader: string | null): SessionRef {
-  const existing = parseCookieValue(cookieHeader, SESSION_COOKIE_NAME);
-  if (existing) return { id: existing, isNew: false };
-  return { id: newSessionId(), isNew: true };
+export function resolveSession(
+  cookieHeader: string | null,
+  isolated = false
+): SessionRef {
+  const name = isolated ? ISOLATED_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
+  const existing = parseCookieValue(cookieHeader, name);
+  const ref = existing
+    ? { id: existing, isNew: false }
+    : { id: newSessionId(), isNew: true };
+  return isolated ? { ...ref, isolated } : ref;
 }
 
 export interface ParsedSetCookie {
@@ -168,6 +184,8 @@ export class CookieJar {
     now: number = Date.now()
   ): void {
     this.gc(now);
+    // 保存するものが無ければセッションを作らない（上限に達したとき、使っているものを追い出さない）。
+    if (setCookies.length === 0) return;
     const { origin, hostname, pathname } = new URL(url);
     const isIpHost = isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
     const session = this.touch(sessionId, now);

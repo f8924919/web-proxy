@@ -513,9 +513,47 @@ URL 書き換え方式のため、すべての中継先は**単一のプロキ�
 すべての中継先が単一のプロキシ origin 上で実行されるため、ブラウザのオリジン境界によるサイト間分離が効かない構造的制約が残る（OWASP A01 / A05 / CWE-346）。脅威は 2 系統あり、現状の到達点は以下のとおり。
 
 - **脅威 (a) `document.cookie` 露出**: 中継した悪性サイト（または XSS を受けた中継サイト）の JS が `document.cookie` から他サイトの中継 Cookie を読み取る経路。**サーバー発行の `Set-Cookie` は #151 Phase 1（サーバー側 jar・[§サイト間 Cookie アイソレーション](#サイト間-cookie-アイソレーション)）で塞いだ**（クライアントへ返さないため `document.cookie` に現れない）。ただし中継先 JS が `document.cookie` で直接書く **client-only Cookie は対象外**で、これらは引き続き同一オリジンの `document.cookie` で共有される（横取りシムによる回収は将来課題）。
-- **脅威 (b) 同一オリジン fetch のセッション乗っ取り**: 同一プロキシ origin ゆえ、悪性サイト JS が `fetch('/api/proxy/https/victim/…')` を発行でき、被害サイト宛リクエストには jar の Cookie がサーバー側で自動付与される（`HttpOnly` でも起こる）。jar はリクエストの発行元サイトを識別できないため、**jar 化では解消されない**。これは #151 Phase 2（サブドメイン origin 分離）で構造的に解消する。
+- **脅威 (b) 同一オリジン fetch のセッション乗っ取り**: 同一プロキシ origin ゆえ、悪性サイト JS が `fetch('/api/proxy/https/victim/…')` を発行でき、被害サイト宛リクエストには jar の Cookie がサーバー側で自動付与される（`HttpOnly` でも起こる）。jar はリクエストの発行元サイトを識別できないため、**jar 化では解消されない**。[分離モード](#サブドメインによる-origin-分離156)（#151 Phase 2）を有効にすると、ブラウザの Same-Origin Policy で止まる。
 - **緩和策（#131 のスコープ）**: プロキシ自身の UI レスポンスに `X-Frame-Options: DENY` を付与してクリックジャッキングを防ぐ（[§プロキシ UI レスポンスのクリックジャッキング防止](#プロキシ-ui-レスポンスのクリックジャッキング防止131)）。これは UI の枠外埋め込みを塞ぐ最小緩和であり、サイト間分離そのものは解決しない。
-- **運用上の前提**: Phase 1 で server-set Cookie の `document.cookie` 露出は塞いだが、脅威 (b)（および client-only Cookie 経由の (a)）は Phase 2 完了まで残る。**信頼できないサイトと、認証セッションを持つサイトを同一タブ（同一プロキシ origin）で併用しないこと。** 本質的な解決の方針は #151 で決定済み（**両者併用の段階導入**）。Phase 2 はサブドメイン origin 分離（ワイルドカード証明書・feature-flag）で同一オリジン fetch のセッション乗っ取りまで解消する。比較・方針の詳細とロードマップは [docs/task/151-cross-site-isolation-spike.md](../../task/151-cross-site-isolation-spike.md)（実装は Phase 別の別 Issue で進行）。
+- **運用上の前提**: Phase 1 で server-set Cookie の `document.cookie` 露出は塞いだが、脅威 (b)（および client-only Cookie 経由の (a)）は、分離モードを有効にしない限り残る。**信頼できないサイトと、認証セッションを持つサイトを同一タブ（同一プロキシ origin）で併用しないこと。** 方式の比較と方針は [docs/task/151-cross-site-isolation-spike.md](../../task/151-cross-site-isolation-spike.md)。
+
+### サブドメインによる origin 分離（#156）
+
+> 関連アーキテクチャ: [arch/proxy.md §isolation.ts](../../arch/proxy.md#srclibproxyisolationtsサブドメインによる-origin-分離156)。運用の前提（DNS・証明書・リバースプロキシ）: [setup.md §9.5](../../setup.md#95-サブドメインによる-origin-分離156)。
+
+`PROXY_ISOLATION_ORIGIN`（例 `https://proxy.example`）を設定すると、中継先の origin ごとに別のサブドメインを割り当て、ブラウザの Same-Origin Policy でサイト間を隔てる（**分離モード**）。未設定なら無効で、この節の規則はどれも働かない。
+
+- **割り当て**: `https://<ラベル>.proxy.example/browse/<scheme>/<host>/…`。ラベルは中継先の origin（スキーム・ホスト・ポート）の SHA-256 の先頭 160 ビットを base32 にした 32 文字。スキームやサブドメインが違えば別の割り当てになる。パスの形式は従来と同じ。
+- **設定値**: https の origin（パス・クエリなし）で、2 ラベル以上のドメイン。http は `*.localhost` だけ。使えない値なら、分離なしで動かさずに中継を `500` で止める。
+- **ページ遷移**: `Host` が中継先の割り当てと違えば、中継せずに正しいサブドメインへ `307` で送る（`?url=` 形式の GET / POST も同じ）。この転送は認証・レート制限・ループ検出の対象にしない。
+- **上流のリダイレクト**: 同じ origin の中ではサーバーが追う。別の origin へ向かうときは追わず、転送の応答の Cookie を保存してから、ブラウザを転送先のサブドメインへ送る（`301` は `302`、`308` は `307` にする。途中で POST が GET に変わっていれば `303` にし、本文を別の origin へ渡さない）。ブラウザティアと自動昇格が別の origin で終わったときは、内容を捨てて `302` で送る。
+- **素材（`/api/proxy`）**: 割り当てサブドメインでだけ中継し、ほかのホストでは `404`。中継先はページと別のサイトでもよい。文書として直接開かれてもそのサブドメインの origin で動かないよう `Content-Security-Policy: sandbox` を付ける。JS は、`Content-Type` の値全体が JS の MIME（`charset` のみ可）で、文書や埋め込みとしての要求でない場合だけ除く。リダイレクトは従来どおりサーバーが追う。
+- **プロキシ自身の画面**: 解錠画面は `home.proxy.example` でだけ出す。未認証のページ遷移と、ほかのホストの `/unlock` は、`401` ではなく `303` でそこへ送る。中継した JS と同じ origin で出すと、入力中のトークンを読まれるため。アドレスバーの「ホーム」も `home` を指す。
+- **プロキシ自身を中継先にしない**: 中継先のホストが親ドメインかその配下なら `403`。
+- **Cookie**:
+  - セッション ID は `__Host-pxy_sid`（`Secure; HttpOnly; SameSite=Lax; Path=/`）。サブドメインごとに別のセッションになり、ほかのサブドメインの JS からは差し替えられない。
+  - 認証の `__pxy_auth` には親ドメインの `Domain` と `Secure` を付け、1 回の解錠を全サブドメインで使う。
+  - ページの JS が `document.cookie` / `cookieStore` で書く Cookie からは、注入スクリプトが `Domain` を除く。除かないと、`location.hostname` から上位ドメインを求めるスクリプトの Cookie が親ドメインに載り、ほかの中継先から読める。
+- **別のサイトからの要求**: サブドメイン同士は same-site なので、`SameSite` では止められない。`Sec-Fetch-*` で要求元を見て、jar の Cookie の扱いを決める。
+
+  | 要求                                                              | Cookie を送る | 応答の Cookie を保存する |
+  | ----------------------------------------------------------------- | ------------- | ------------------------ |
+  | 同じ origin（`same-origin`）、利用者自身の操作（`none`）          | ◯             | ◯                        |
+  | 別のサイトからのトップレベルの GET 遷移（リンク・リダイレクト）   | ◯             | ◯                        |
+  | 別のサイトからのトップレベルの POST（フォーム）                   | ×             | ◯                        |
+  | 別のサイトからの fetch・素材・iframe、`Sec-Fetch-Site` が無い要求 | ×             | ×                        |
+
+- **応答ヘッダー**: 上流の `Clear-Site-Data`・`Service-Worker-Allowed`・`Access-Control-*`・`Timing-Allow-Origin`・CDN 向けの `*CDN-Cache-Control` / `Surrogate-Control` を除く。`Cache-Control` は `private` にし、`Vary: Sec-Fetch-Site` を足す。`Cross-Origin-Resource-Policy` は、ページと、Cookie を送ってよい要求への素材を `same-origin`、それ以外の素材を `cross-origin` にする。ページには `Origin-Agent-Cluster: ?1` を付ける。上流の `X-Frame-Options`（`DENY` / `SAMEORIGIN`）は、origin が中継先と 1 対 1 なのでそのまま返す。
+- **BASE_PATH との併用**: できる。サブドメインの URL は絶対 URL で返すため、リバースプロキシは prefix を付け直さない。プロキシ側で `BASE_PATH` を含めて組み立てる。全サブドメインで同じ prefix を剥がすこと（確認: `/app/` を剥がす nginx と Chromium で、遷移・POST・fetch・SW の登録・分離が成立）。
+
+**既知の制約**:
+
+- 同じ登録ドメインの中でも、origin が違えば別のサイトとして扱う。`login.example.com` で得た Cookie は `www.example.com` へ引き継がれず、`www` から `login` への POST には `login` の Cookie が付かない。サブドメインをまたぐログインは成立しないことがある。
+- 別のサイトの iframe は、最初の読み込みが Cookie なしになる（読み込んだ後の、iframe 自身の要求には付く）。ブラウザティアが転送先で得た Cookie も、転送先のサブドメインへは引き継がない。
+- 別のサイトが、リンクやフォームで中継先の URL をトップレベルで開かせると、その応答の Cookie は保存される（利用者を別のアカウントでログインさせる、ログイン CSRF）。通常の Web の `SameSite=Lax` と同じ範囲で、中継先自身の対策に委ねる。
+- 中継先の CSP は除去しているため、`frame-ancestors` だけで埋め込みを禁じているサイトは、ほかの中継先の iframe に入れられる（クリックジャッキング）。
+- 中継した JS は、親ドメインの `Domain` を付けた Cookie を意図して書ける（シムが無い空の iframe から書くなど）。ほかの中継先の `document.cookie` に値を混ぜたり、Cookie の数の上限で認証 Cookie を追い出したりできる。ブラウザの Cookie を消せば直る。親ドメインを Public Suffix List に載せない限り残る。
+- アドレスバーは中継先のページの中にあるため、入力した URL はそのページの JS から読める（従来どおり）。割り当てサブドメインの `/` でもホーム画面が開くが、解錠画面と違い秘密は扱わない。
 
 ### Authorization のオリジンスコープ（#136）
 

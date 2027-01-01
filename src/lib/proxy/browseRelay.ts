@@ -19,9 +19,22 @@ import { sanitizeHeaders, htmlUiHeaders } from "@/lib/proxy/headers";
 import {
   cookieJar,
   buildSessionCookie,
+  resolveSession,
   setCookiesFromHeaders,
   type SessionRef,
 } from "@/lib/proxy/cookieJar";
+import {
+  isolationConfigFromEnv,
+  isolatedBrowseUrl,
+  isolatePageHeaders,
+  isIsolationHostname,
+  isolationLabel,
+  labelFromHost,
+  cookieAccess,
+  homeUrl,
+  type IsolationConfig,
+} from "@/lib/proxy/isolation";
+import { buildBrowsePath } from "@/lib/proxy/browsePath";
 import { isNullBodyStatus } from "@/lib/proxy/response";
 import { pageRateLimiter } from "@/lib/proxy/rateLimit";
 import { isAllowedTarget, allowedPortsFromEnv } from "@/lib/proxy/targetPolicy";
@@ -95,8 +108,70 @@ function issueSessionCookie(
   outHeaders: Headers
 ): void {
   if (session?.isNew) {
-    outHeaders.append("Set-Cookie", buildSessionCookie(session.id, BASE_PATH));
+    outHeaders.append(
+      "Set-Cookie",
+      buildSessionCookie(session.id, BASE_PATH, session.isolated)
+    );
   }
+}
+
+// 中継する応答のヘッダーを組み立てる（サニタイズ・セッション発行・分離モードの追加）。
+function pageHeaders(
+  upstream: Headers,
+  finalUrl: string,
+  session: SessionRef | undefined
+): Headers {
+  const headers = sanitizeHeaders(upstream, finalUrl);
+  issueSessionCookie(session, headers);
+  if (isolationConfigFromEnv()) isolatePageHeaders(headers, upstream);
+  return headers;
+}
+
+// 中継先のブラウズ URL へ転送する。通常はアプリ相対（BASE_PATH はリバースプロキシが付け直す）、
+// 分離モードでは中継先に割り当てたサブドメインの絶対 URL。
+export function browseRedirect(
+  targetUrl: string,
+  status: number,
+  session?: SessionRef
+): Response {
+  let isolation: IsolationConfig | null;
+  try {
+    isolation = isolationConfigFromEnv();
+  } catch (err) {
+    return isolationConfigErrorResponse(err);
+  }
+  const headers = new Headers({
+    Location: isolation
+      ? isolatedBrowseUrl(isolation, targetUrl, BASE_PATH)
+      : buildBrowsePath(targetUrl, ""),
+  });
+  issueSessionCookie(session, headers);
+  return new Response(null, { status, headers });
+}
+
+function isolationConfigErrorResponse(err: unknown): Response {
+  logError("[proxy/isolation]", err);
+  return htmlResponse("プロキシの設定に誤りがあります。", 500);
+}
+
+// 要求のセッションと、中継先へ送る jar の Cookie を決める（#151 Phase 1）。分離モードでは、
+// ほかのサブドメインからの要求に jar を使わない。保存もしないときは session を返さない（#156）。
+export function browseSession(
+  req: NextRequest,
+  targetOrigin: string
+): { session: SessionRef | undefined; jarCookie: string } {
+  const isolated = isolationConfigFromEnv() !== null;
+  const access = isolated
+    ? cookieAccess(req.method, req.headers)
+    : { send: true, store: true };
+  if (!access.store) return { session: undefined, jarCookie: "" };
+  const session = resolveSession(req.headers.get("cookie"), isolated);
+  return {
+    session,
+    jarCookie: access.send
+      ? cookieJar.cookieHeader(session.id, targetOrigin)
+      : "",
+  };
 }
 
 export function errorHtml(message: string): string {
@@ -123,6 +198,28 @@ function loopGuidanceResponse(): Response {
 // レート制限・ナビゲーションループ検出を行い、打ち切るべきなら Response を返す。
 // 続行可能なら null を返す。GET / POST の両ルートで共通利用する。
 export function browseGuards(req: NextRequest, parsed: URL): Response | null {
+  // 分離モード（#156）では、中継先に割り当てたサブドメインでだけ中継する。違うホストに届いたら
+  // 正しいサブドメインへ送る（307 なので POST は本文ごと送り直される）。転送先で改めて検査するため、
+  // 認証・レート制限・ループ検出より前に行い、1 回の遷移を二重に数えない。
+  let isolation: IsolationConfig | null;
+  try {
+    isolation = isolationConfigFromEnv();
+  } catch (err) {
+    return isolationConfigErrorResponse(err);
+  }
+  if (isolation) {
+    if (isIsolationHostname(parsed.hostname, isolation)) {
+      return htmlResponse(
+        "このアドレスへのアクセスは許可されていません。",
+        403
+      );
+    }
+    const label = labelFromHost(req.headers.get("host"), isolation);
+    if (label !== isolationLabel(parsed.origin)) {
+      return browseRedirect(parsed.href, 307);
+    }
+  }
+
   // 任意の共有トークン認証（#148）。有効（PROXY_AUTH_TOKEN 設定時）かつ未認証なら、
   // レート制限等を消費する前にトークン入力フォーム付き 401 を返す。redirect は元の閲覧 URL
   // （アプリ相対・BASE_PATH なし）。解錠後に /unlock がここへ 303 で戻す。
@@ -138,6 +235,16 @@ export function browseGuards(req: NextRequest, parsed: URL): Response | null {
       req.nextUrl.pathname + req.nextUrl.search,
       BASE_PATH
     );
+    // 分離モードでは、解錠画面を中継先と同じ origin で出さない。
+    if (isolation) {
+      const query = new URLSearchParams({ redirect: redirectTo });
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: homeUrl(isolation, `${BASE_PATH}/unlock?${query}`),
+        },
+      });
+    }
     return new Response(unlockHtml(redirectTo, BASE_PATH), {
       status: 401,
       headers: htmlUiHeaders(),
@@ -200,10 +307,8 @@ async function promoteToBrowser(
     // 自体は成功しており、取得した Cookie はターゲットが正当に発行したもの（Cookie セッション
     // ウォーミングはブラウザティアの意図した機能）。ここから下で失敗しても保存は残す。
     storeRelayCookies(session, finalUrl, response.headers);
-    // sanitizeHeaders は新規 Headers を返す純粋関数。issueSessionCookie は破壊的なので
-    // 候補側の新規 Headers にだけ適用する（初回の outHeaders には触れない）。
-    const outHeaders = sanitizeHeaders(response.headers, finalUrl);
-    issueSessionCookie(session, outHeaders);
+    // pageHeaders は新規 Headers を返す（初回の outHeaders には触れない）。
+    const outHeaders = pageHeaders(response.headers, finalUrl, session);
     const html = await readTextWithLimit(response, maxBytes);
     // ここまで成功して初めて呼び出し側へ返す（＝差し替えられる）。
     return { res: response, finalUrl, outHeaders, html };
@@ -270,15 +375,19 @@ export async function relayBrowse(
   }
 
   try {
+    // 分離モードでは、別の origin の内容をこのサブドメインで出さない（#156）。上流がほかの origin へ
+    // 転送したら、サーバーで追わずにブラウザを割り当て先のサブドメインへ送る。
+    const isolated = isolationConfigFromEnv() !== null;
+    if (isolated) fetchOptions = { ...fetchOptions, stopAtCrossOrigin: true };
     let res: Response;
     let finalUrl: string;
+    let redirect: ProxyFetchResult["redirect"];
     try {
-      ({ response: res, finalUrl } = await fetchTarget(
-        parsed.href,
-        fetchOptions,
-        useBrowser,
-        session
-      ));
+      ({
+        response: res,
+        finalUrl,
+        redirect,
+      } = await fetchTarget(parsed.href, fetchOptions, useBrowser, session));
     } catch (err) {
       if (err instanceof SsrfBlockedError) {
         return htmlResponse("アクセスできない URL です。", 403);
@@ -304,8 +413,15 @@ export async function relayBrowse(
     // baseUrl と揃える。#42）をキーに jar へ格納する（#151 Phase 1）。新規セッションなら
     // __pxy_sid を発行する。
     storeRelayCookies(session, finalUrl, res.headers);
-    let outHeaders = sanitizeHeaders(res.headers, finalUrl);
-    issueSessionCookie(session, outHeaders);
+    if (redirect) {
+      await res.body?.cancel().catch(() => {});
+      return browseRedirect(redirect.url, redirect.status, session);
+    }
+    // ブラウザティアは転送もページ内の遷移も自分で追うため、最終 URL で判定する。
+    const leftOrigin = (url: string) =>
+      isolated && new URL(url).origin !== parsed.origin;
+    if (leftOrigin(finalUrl)) return browseRedirect(finalUrl, 302, session);
+    let outHeaders = pageHeaders(res.headers, finalUrl, session);
 
     try {
       // 204/304 などボディを持てないステータスはボディを null にして中継する
@@ -346,11 +462,14 @@ export async function relayBrowse(
         // null を返し、中継ティアの応答一式がそのまま使われる（混在させない。#253）。
         if (promoted) {
           ({ res, finalUrl, outHeaders, html } = promoted);
+          if (leftOrigin(finalUrl)) {
+            return browseRedirect(finalUrl, 302, session);
+          }
         }
       }
 
       // baseUrl はリダイレクト追従後の最終 URL を用いる（#42）。
-      const rewritten = rewriteHtml(html, finalUrl);
+      const rewritten = rewriteHtml(html, finalUrl, isolationConfigFromEnv());
       outHeaders.set("Content-Type", "text/html; charset=utf-8");
       return new Response(rewritten, {
         status: res.status,

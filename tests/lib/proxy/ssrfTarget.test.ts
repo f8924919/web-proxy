@@ -231,6 +231,55 @@ describe("proxyFetch の宛先の検査（#374）", () => {
     );
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  // 分離モード（#156）。別の origin の内容を、転送元のサブドメインで出さないための停止。
+  describe("stopAtCrossOrigin", () => {
+    const reply = (status: number, location: string) =>
+      new Response(null, { status, headers: { location } });
+    const stop = { stopAtCrossOrigin: true };
+
+    test.each([
+      [301, 302],
+      [302, 302],
+      [303, 303],
+      [307, 307],
+      [308, 307],
+    ])("別の origin への %i は追わず、%i として返す", async (from, to) => {
+      fetchMock.mockResolvedValueOnce(reply(from, "http://public.test/x#h"));
+      const { redirect, finalUrl } = await proxyFetch(ORIGIN, stop);
+      expect(redirect).toEqual({ url: "http://public.test/x#h", status: to });
+      expect(finalUrl).toBe(ORIGIN);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    test("同じ origin への転送は追う", async () => {
+      fetchMock
+        .mockResolvedValueOnce(reply(302, "/next"))
+        .mockResolvedValueOnce(new Response("ok"));
+      const { redirect, finalUrl } = await proxyFetch(ORIGIN, stop);
+      expect(redirect).toBeUndefined();
+      expect(finalUrl).toBe(new URL("/next", ORIGIN).href);
+    });
+
+    test("POST が GET に変わった後の 307 は 303 で返す（本文を別の origin へ渡さない）", async () => {
+      fetchMock
+        .mockResolvedValueOnce(reply(302, "/next"))
+        .mockResolvedValueOnce(reply(307, "http://public.test/x"));
+      const { redirect } = await proxyFetch(ORIGIN, {
+        ...stop,
+        method: "POST",
+        body: "password=secret",
+      });
+      expect(redirect?.status).toBe(303);
+    });
+
+    test("http(s) 以外への転送は、従来どおり断る", async () => {
+      fetchMock.mockResolvedValueOnce(reply(302, "ftp://public.test/"));
+      await expect(proxyFetch(ORIGIN, stop)).rejects.toBeInstanceOf(
+        TargetNotAllowedError
+      );
+    });
+  });
 });
 
 beforeAll(() => {

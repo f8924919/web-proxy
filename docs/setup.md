@@ -155,6 +155,16 @@ NEXT_PUBLIC_BASE_PATH=/proxy/3000
 
 > **TLS 必須**: トークンは Cookie 値・`X-Proxy-Token` ヘッダーに平文で載ります。盗聴を防ぐため、有効化する場合は前段で必ず TLS 終端してください。単一の共有トークンであり利用者ごとの識別・失効はできません（詳細・既知の制約は上記仕様を参照）。
 
+### サブドメインによる origin 分離（任意）
+
+中継先ごとに別のサブドメインを割り当て、サイト間をブラウザの Same-Origin Policy で隔てるサーバー専用 env（`NEXT_PUBLIC_` なし）。**未設定なら従来どおり単一の origin で動く**。仕様は [docs/spec/features/proxy.md §サブドメインによる origin 分離](spec/features/proxy.md#サブドメインによる-origin-分離156)。
+
+| 環境変数                 | 既定値 | 用途                                                                                                                                                                                                     |
+| ------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PROXY_ISOLATION_ORIGIN` | （空） | 割り当てるサブドメインの親の origin（例 `https://proxy.example`）。https のみ（手元の確認用に `http://proxy.localhost:3000` のような `*.localhost` は http も可）。使えない値なら、中継を `500` で止める |
+
+有効にする前に、[§9.5](#95-サブドメインによる-origin-分離156) の DNS・証明書・リバースプロキシを用意する。
+
 ### エラーログのレベル制御（機微 URL マスキング・任意）
 
 中継の異常系ログ（`console.error`）の出力量を制御するサーバー専用 env（`NEXT_PUBLIC_` なし）。閲覧先 URL・ホスト・IP はログ出力前に常時 redact される（レベルに依らず）。仕様は [docs/spec/features/proxy.md §エラーログとプライバシー](spec/features/proxy.md#エラーログとプライバシー機微-url-のマスキング138)。
@@ -426,3 +436,33 @@ egress IP の質に依存するため、実測は residential IP を持つ外部
 2. `PROXY_BROWSER_MODE=allowlist` / `PROXY_BROWSER_HOSTS=google.com` でブラウザティアを有効化。
 3. `npm run debug:browser -- 'https://www.google.com/search?q=test'` または proxy 経由で実アクセスし、`/sorry/`（reCAPTCHA）・enablejs ループに落ちずに結果が出るかを確認。
 4. 結果（通る / 通らない・どの IP 種別で）を `docs/task/archive/73-*.md` か後続メモに記録する。
+
+### 9.5 サブドメインによる origin 分離（#156）
+
+`PROXY_ISOLATION_ORIGIN=https://proxy.example` で有効にする（[§5](#5-環境変数)）。次の前提がそろわないデプロイでは設定しない。
+
+- **専用の親ドメイン**: 配下に、ほかのアプリを置かない。解錠後の認証 Cookie（値は `PROXY_AUTH_TOKEN` そのもの）が配下の全ホストへ送られ、中継した JS は親ドメインへ Cookie を書ける。分離なしで公開していたドメインも使わない（中継先が登録した Service Worker が利用者のブラウザに残っている）。
+- **DNS**: `*.proxy.example` をプロキシへ向ける。利用者の入口は `https://home.proxy.example/`（これもワイルドカードに含まれる）。親ドメイン自体のレコードは要らない。
+- **証明書**: `*.proxy.example` のワイルドカード証明書。割り当てはどれも 1 階層なので、これ 1 枚で足りる。
+  - Let's Encrypt のワイルドカード証明書は DNS 認証（DNS-01）でだけ取れる。更新を自動化するには、DNS を書き換える API トークンがサーバーに要る。
+  - Cloudflare のプロキシを通す場合、ブラウザに見せる証明書は Cloudflare が用意する。無料の Universal SSL の対象は `*.<登録ドメイン>` までなので、親ドメインには登録ドメインそのものを使う（`*.proxy.example.com` は対象外）。オリジン側にも証明書が要る。SSL/TLS モードは Full (strict) にし、Cloudflare Origin CA の証明書などを置く。Full でも動くが、オリジンの証明書を検証しない。
+- **リバースプロキシ**: `Host` を書き換えずに渡す。nginx の `proxy_pass` は既定で書き換えるため、`proxy_set_header Host $http_host;` を必ず書く。書き換わると、正しいサブドメインへの転送が終わらない。
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name *.proxy.example;
+    ssl_certificate     /etc/nginx/certs/wildcard.pem;
+    ssl_certificate_key /etc/nginx/certs/wildcard.key;
+    location / {
+        proxy_pass http://web-proxy:3000;
+        proxy_set_header Host $http_host;
+    }
+}
+```
+
+- **前段の認証（Cloudflare Access など）**: 認証がホスト単位だと、初めてのサブドメインへ移るたびに割り込む。ワイルドカードを 1 つのアプリケーションとして設定する。
+- **ブラウザ**: `Sec-Fetch-*` を送るもの（2023 年以降の主要ブラウザ）。送らないブラウザでも表示はできるが、ログインは保たれない。
+- **切り替え**: 有効・無効を切り替えると、中継先のログインと、ブラウザに保存されたデータは引き継がれない。
+
+手元で試すには、`PROXY_ISOLATION_ORIGIN=http://proxy.localhost:3000` で起動し、`http://home.proxy.localhost:3000/` を開く（Chromium は `*.localhost` を自分で `127.0.0.1` に解決する）。`npm run debug:browser` の `BASE_PATH` の再現（§8.3）は、割り当てサブドメインには働かない。

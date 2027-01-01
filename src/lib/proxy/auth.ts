@@ -46,45 +46,65 @@ export function parseCookieValue(
   cookieHeader: string | null,
   name: string
 ): string | null {
-  if (!cookieHeader) return null;
+  return parseCookieValues(cookieHeader, name)[0] ?? null;
+}
+
+// 同名の Cookie の値をすべて返す。Domain や Path が違えば、同じ名前でも別の Cookie として届く。
+function parseCookieValues(
+  cookieHeader: string | null,
+  name: string
+): string[] {
+  const values: string[] = [];
+  if (!cookieHeader) return values;
   for (const part of cookieHeader.split(";")) {
     const trimmed = part.trim();
     const eq = trimmed.indexOf("=");
     if (eq === -1) continue;
     if (trimmed.slice(0, eq).trim() === name) {
-      return trimmed.slice(eq + 1).trim();
+      values.push(trimmed.slice(eq + 1).trim());
     }
   }
-  return null;
+  return values;
 }
 
-// 提示トークンを取り出す純粋関数。X-Proxy-Token ヘッダー（優先）→ __pxy_auth Cookie の順。
-// どちらも空・無しなら null。
-export function presentedToken(
+// 提示トークンの候補を取り出す純粋関数。X-Proxy-Token ヘッダーがあればそれだけ、無ければ
+// __pxy_auth Cookie の値すべて。Domain や Path が違う同名の Cookie は並んで届くため、分離モード
+// （isolation.ts）の切り替えの前に発行したものや、ほかのサブドメインの JS が書いたものが先に
+// 来ても、正しい値を見落とさないようにする（#156）。
+export function presentedTokens(
   headerValue: string | null,
   cookieHeader: string | null
-): string | null {
+): string[] {
   const fromHeader = headerValue?.trim();
-  if (fromHeader) return fromHeader;
-  const fromCookie = parseCookieValue(cookieHeader, AUTH_COOKIE_NAME);
-  return fromCookie || null;
+  if (fromHeader) return [fromHeader];
+  return parseCookieValues(cookieHeader, AUTH_COOKIE_NAME).filter(Boolean);
 }
 
-// 認証可否を判定する純粋関数。config が null（無効）なら常に true。有効なら提示トークンと
-// config.token を定数時間比較する。
+// 認証可否を判定する純粋関数。config が null（無効）なら常に true。有効なら提示トークンの
+// どれかが config.token と一致するかを、定数時間比較で確かめる。
 export function isAuthorized(
   headerValue: string | null,
   cookieHeader: string | null,
   config: ProxyAuthConfig | null
 ): boolean {
   if (config === null) return true;
-  return tokensMatch(presentedToken(headerValue, cookieHeader), config.token);
+  return presentedTokens(headerValue, cookieHeader).some((token) =>
+    tokensMatch(token, config.token)
+  );
 }
 
 // 認証 Cookie の Set-Cookie 値を組み立てる純粋関数。HttpOnly / SameSite=Lax を付け、
 // Path は BASE_PATH（あれば）にスコープする。Secure は TLS 終端構成（アプリは http で
 // 受ける）を壊さないため付けない（盗聴対策はトランスポート層の責務）。
-export function buildAuthCookie(token: string, basePath: string): string {
+// domain は分離モードの親ドメイン。1 回の解錠を全サブドメインで使うために付ける。
+export function buildAuthCookie(
+  token: string,
+  basePath: string,
+  domain?: string
+): string {
+  if (domain) {
+    return `${AUTH_COOKIE_NAME}=${token}; Domain=${domain}; Secure; HttpOnly; SameSite=Lax; Path=/`;
+  }
   const path = basePath || "/";
   return `${AUTH_COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=${path}`;
 }

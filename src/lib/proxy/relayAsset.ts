@@ -20,6 +20,14 @@ import {
   buildSessionCookie,
   setCookiesFromHeaders,
 } from "@/lib/proxy/cookieJar";
+import {
+  isolationConfigFromEnv,
+  isolateAssetHeaders,
+  isIsolationHostname,
+  labelFromHost,
+  cookieAccess,
+  type IsolationConfig,
+} from "@/lib/proxy/isolation";
 import { isNullBodyStatus } from "@/lib/proxy/response";
 import { assetRateLimiter } from "@/lib/proxy/rateLimit";
 import { isAllowedTarget, allowedPortsFromEnv } from "@/lib/proxy/targetPolicy";
@@ -49,6 +57,19 @@ export async function relayAsset(
   req: NextRequest,
   targetHref: string
 ): Promise<Response> {
+  // 分離モード（#156）では、割り当てサブドメインでだけ中継する。プロキシ自身のホストで中継すると、
+  // 中継した内容が解錠画面と同じ origin に載る。
+  let isolation: IsolationConfig | null;
+  try {
+    isolation = isolationConfigFromEnv();
+  } catch (err) {
+    logError("[proxy/isolation]", err);
+    return new Response("Internal Server Error", { status: 500 });
+  }
+  if (isolation && !labelFromHost(req.headers.get("host"), isolation)) {
+    return new Response("Not Found", { status: 404 });
+  }
+
   // 任意の共有トークン認証（#148）。有効かつ未認証ならアセットは HTML フォームではなく
   // 401（プレーン）で弾く。通常はページ自体が先に 401 で止まるため、ここに来るのは Cookie
   // 欠落時に限られる。レート制限・同時接続スロットを消費する前に検査する。
@@ -78,7 +99,10 @@ export async function relayAsset(
 
   // 中継先スキーム・ポートの制限（オープンプロキシ乱用対策・#133）。非 http(s)・許可外
   // ポート（既定 80/443・PROXY_ALLOWED_PORTS で追加）は中継せず 403 を返す。
-  if (!isAllowedTarget(parsed, allowedPortsFromEnv())) {
+  if (
+    !isAllowedTarget(parsed, allowedPortsFromEnv()) ||
+    (isolation && isIsolationHostname(parsed.hostname, isolation))
+  ) {
     return new Response("Forbidden", { status: 403 });
   }
 
@@ -99,8 +123,17 @@ export async function relayAsset(
   try {
     // Cookie はブラウザ受信分を使わず、__pxy_sid セッション × ターゲット origin で jar から
     // 復元した分だけを上流へ転送する（#151 Phase 1。サイト間アイソレーション）。
-    const session = resolveSession(req.headers.get("cookie"));
-    const jarCookie = cookieJar.cookieHeader(session.id, parsed.origin);
+    // 分離モードでは、ほかのサブドメインからの要求に jar を使わない（#156）。
+    const access = isolation
+      ? cookieAccess(req.method, req.headers)
+      : { send: true, store: true };
+    const session = resolveSession(
+      req.headers.get("cookie"),
+      isolation !== null
+    );
+    const jarCookie = access.send
+      ? cookieJar.cookieHeader(session.id, parsed.origin)
+      : "";
     // GET/HEAD は既存の許可リスト（Cookie/Authorization）を維持。
     // 非 GET は拒否リスト方式で広めにヘッダーを転送し、ボディも転送する。
     const isBodyMethod = req.method !== "GET" && req.method !== "HEAD";
@@ -152,14 +185,17 @@ export async function relayAsset(
     // 中継 Cookie はブラウザへ返さず、リダイレクト追従後の最終 URL の origin（書き換え基準
     // baseUrl と揃える。#42）をキーに jar へ格納する（#151 Phase 1）。新規セッションなら
     // __pxy_sid を発行する。
-    cookieJar.store(session.id, finalUrl, setCookiesFromHeaders(res.headers));
+    if (access.store) {
+      cookieJar.store(session.id, finalUrl, setCookiesFromHeaders(res.headers));
+    }
     const outHeaders = sanitizeHeaders(res.headers, finalUrl);
-    if (session.isNew) {
+    if (session.isNew && access.store) {
       outHeaders.append(
         "Set-Cookie",
-        buildSessionCookie(session.id, BASE_PATH)
+        buildSessionCookie(session.id, BASE_PATH, isolation !== null)
       );
     }
+    if (isolation) isolateAssetHeaders(outHeaders, req.headers, access);
 
     // 要求 Origin が自プロキシと同一オリジンの場合のみ CORS 許可ヘッダーを付与する。
     // 第三者クロスオリジンへは無検証エコー＋Allow-Credentials を返さない（#27）。
