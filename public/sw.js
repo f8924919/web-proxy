@@ -46,7 +46,7 @@
 
   // 要求元ページ URL からターゲット URL を取り出す。パス反映ナビ形式
   // （/browse/<scheme>/<host>/<path>・#115）と後方互換 /browse?url=<target> の両方に対応する。
-  // rewrite.ts の extractBrowseTarget と同形（SW は importScripts 不可のため自前で持つ）。
+  // injectedHelpers.ts の extractBrowseTarget と同形（SW は importScripts 不可のため自前で持つ）。
   function extractTarget(pageUrl) {
     try {
       const u = new URL(pageUrl);
