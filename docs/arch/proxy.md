@@ -32,6 +32,7 @@ src/
 │       ├── browseRelay.ts    # ブラウズ中継の共通処理（両 route が共有。ティア選択・ループ検出・HTML 書き換え）
 │       ├── headers.ts        # レスポンスヘッダー処理・認証ヘッダー転送
 │       ├── cookieJar.ts      # サーバー側 Cookie jar（中継 Cookie をクライアントへ返さず origin 別保持・#151 Phase 1）
+│       ├── isolation.ts      # サブドメインによる origin 分離（割り当て・要求元の判定・応答ヘッダー。#156）
 │       ├── clientIp.ts       # クライアント IP 解決（レート制限のキー）
 │       ├── rateLimit.ts      # インメモリ レート制限（ページ/アセット別バケット）
 │       ├── targetPolicy.ts   # 中継対象スキーム・ポート制限（オープンプロキシ乱用対策・#133）
@@ -911,13 +912,13 @@ interface StoredCookie {
 
 - **`SESSION_COOKIE_NAME = "__pxy_sid"`**: jar を引くためのセッション ID Cookie 名。`__pxy.`（廃止した旧スコープ接頭辞）・`__pxy_auth`（`auth.ts`）と非衝突。
 - **`newSessionId(): string`**: `crypto.randomUUID()` で不透明なセッション ID を生成する。
-- **`buildSessionCookie(sessionId, basePath): string`**: `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる純粋関数（`buildAuthCookie` に倣い `Secure` は付けない＝TLS 終端構成）。
+- **`buildSessionCookie(sessionId, basePath, isolated?): string`**: 分離モードでは `__Host-pxy_sid`（[§isolation.ts](#srclibproxyisolationtsサブドメインによる-origin-分離156)）。それ以外は `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる純粋関数（`buildAuthCookie` に倣い `Secure` は付けない＝TLS 終端構成）。
 - **`resolveSession(cookieHeader): { id, isNew }`**: 受信 `Cookie` から `__pxy_sid` を読む（`auth.ts` の `parseCookieValue` を再利用）。あれば `{ id, isNew: false }`、無ければ新規 `{ id: newSessionId(), isNew: true }`。`isNew` の場合のみ呼び出し側がレスポンスへ `buildSessionCookie` を `Set-Cookie` する。
 - **`parseSetCookie(setCookie, now): ParsedSetCookie | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
 
 ### `CookieJar`（シングルトン `cookieJar`）
 
-- **`store(sessionId, url, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`url` の origin の下で、`deleted` は除去・それ以外は upsert する。`Domain` が発行元のホストと合わない、またはホストが IP なら、発行したホストだけの Cookie とする。`Path` がなければ `url` から既定の Path を決める（RFC 6265 §5.1.4）。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。
+- **`store(sessionId, url, setCookies, now?)`**: `res.headers.getSetCookie()` の配列を `parseSetCookie` で解析し、`url` の origin の下で、`deleted` は除去・それ以外は upsert する。`Domain` が発行元のホストと合わない、またはホストが IP なら、発行したホストだけの Cookie とする。`Path` がなければ `url` から既定の Path を決める（RFC 6265 §5.1.4）。セッションの `lastAccess` を更新し、origin あたりの保持数に上限を設ける。`setCookies` が空なら何もしない（Cookie を返さない中継のたびにセッションを作ると、上限に達したとき使用中のものを追い出す）。
 - **`cookieHeader(sessionId, origin, now?): string`**: 当該セッション × origin の未失効エントリを `name=value; …` で連結して返す（無ければ空文字）。
 - **`storeMissing(sessionId, url, setCookies, now?)`**: `store` と同じだが、既に保持している名前は上書きしない。
 - **`cookies(sessionId, origin, now?): StoredCookie[]`**: 同じエントリを属性つきで返す（ブラウザティア用）。
@@ -1039,6 +1040,35 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 
 ---
 
+## `src/lib/proxy/isolation.ts`（サブドメインによる origin 分離・#156）
+
+> 関連仕様: [プロキシ機能仕様 §サブドメインによる origin 分離](../spec/features/proxy.md#サブドメインによる-origin-分離156)
+
+**役割**: 分離モードの判断（設定の解釈、割り当て、要求元の判定、応答ヘッダー）をまとめた純粋関数群。`Response` の組み立てと jar の操作は呼び出し側（`browseRelay.ts` / `relayAsset.ts` / `/unlock`）が持つ。
+
+### 設計の要点
+
+- **書き換えはサブドメインを知らない**: `rewrite.ts`・注入スクリプト・`public/sw.js` は、従来どおり `/browse/<scheme>/<host>/…` の相対パスを作る。別のサイトへの遷移は、いったん今のサブドメインに届き、`browseGuards` が正しいサブドメインへ `307` で送る。ラベルの計算と判定がサーバーの 1 か所で済み、書き換えの漏れが分離の穴にならない。代わりに、サイトをまたぐ遷移ごとに 1 往復増える。
+- **ラベルはハッシュ**: Issue の案は `base32url(origin)` だったが、DNS ラベルは 63 文字までで、39 バイトを超える origin が入らない。中継先はパスに載っているため、ラベルから戻せる必要が無い。割り当て方を変えても、古い URL は新しいサブドメインへ転送される（失うのは、ブラウザが origin ごとに持つ保存データだけ）。
+- **中継先の origin と 1 対 1 に保つ**: HTML を返すのは「`Host` のラベル = パスの中継先」かつ「応答の最終 URL が同じ origin」のときだけ。後者のために `proxyFetch` に `stopAtCrossOrigin` を渡し、`relayBrowse` は中継ティア・ブラウザティア・自動昇格後のそれぞれで最終 URL を見る。経路を足すときは、この 2 つを通すこと。
+- **素材は sandbox で守る**: `/api/proxy` は任意のサイトの内容を返すため、上の条件を課せない。文書として開かれたときに origin を持たせないことで守る。`text/javascript, text/html` のような値を Chromium は HTML として実行するため、JS の判定は値全体の一致で行う。JS を除くのは、CSP の仕様が sandbox つきの worker を起動させないため（Chromium 161 は起動した）。
+- **`Sec-Fetch-*` に頼る**: サブドメイン同士は same-site で、`__Host-` Cookie も兄弟からの要求に付く。要求元を見分ける手段はこれしかなく、無ければ Cookie を使わない側に倒す。
+
+### 関数
+
+- **`isolationConfigFromEnv(env?)`**: 無効なら `null`、使えない値なら `IsolationConfigError`。ルートの入口（`browseGuards` / `browseRedirect` / `relayAsset`）で受けて `500` にする。
+- **`isolationLabel(origin)`** / **`labelFromHost(host, config)`** / **`isolatedBrowseUrl(config, url, basePath)`** / **`homeUrl`** / **`isHomeHost`** / **`isIsolationHostname`**: 割り当てと、ホストの判定。
+- **`cookieAccess(method, headers): { send, store }`**: jar をどこまで使ってよいか。`browseSession`（`browseRelay.ts`）と `relayAsset` が使う。`store` が偽なら、ブラウズ中継では `session` を渡さない。ブラウザティアは jar を直接読むため、`jarCookie` を空にするだけでは Cookie が渡る。
+- **`isolatePageHeaders`** / **`isolateAssetHeaders`**: `sanitizeHeaders` の後に適用する。
+
+`document.cookie` の `Domain` を除くシムは `rewrite.ts`（`stripCookieDomain` / `COOKIE_DOMAIN_SHIM_HTML`）にあり、`rewriteHtml` に分離モードの設定を渡したときだけ注入する。
+
+### テスト
+
+`isolation.test.ts`（純粋関数）、`isolation.routes.test.ts`（上流だけを差し替え、ルートからセッション・jar・ヘッダーまで通す。無効時に従来と同じ応答になることも見る）、`rewrite.cookie.dom.test.ts`（シム）、`ssrfTarget.test.ts`（`stopAtCrossOrigin`）。Same-Origin Policy と `__Host-` はブラウザが担うため、ここでは確かめられない。変えたら実ブラウザで確かめる。
+
+---
+
 ## `src/lib/proxy/auth.ts`（認証 / 接続元許可制・#148）
 
 **役割**: 任意の共有トークン認証（既定オフ）の純粋関数群。`PROXY_AUTH_TOKEN` を設定したときのみ全中継経路で認証を要求する。中継本体（`browseGuards` / `relayAsset`）と解錠ルート（`/unlock`）が共通利用する。仕様は [機能仕様 §認証 / 接続元許可制](../spec/features/proxy.md#認証--接続元許可制任意148)。
@@ -1052,12 +1082,12 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 
 - **`tokensMatch(presented: string | null, expected: string): boolean`**: タイミング攻撃を避ける**定数時間比較**。長さが違っても早期 return せず全長を走査する。`presented` が `null` なら `false`。
 - **`parseCookieValue(cookieHeader: string | null, name: string): string | null`**: `Cookie` ヘッダー値から指定名の Cookie を取り出す純粋関数。
-- **`presentedToken(headerValue: string | null, cookieHeader: string | null): string | null`**: `X-Proxy-Token` ヘッダー（優先）→ `__pxy_auth` Cookie の順に提示トークンを取り出す。
-- **`isAuthorized(headerValue, cookieHeader, config): boolean`**: `config` が `null`（無効）なら常に `true`。有効なら `tokensMatch(presentedToken(...), config.token)`。
+- **`presentedTokens(headerValue: string | null, cookieHeader: string | null): string[]`**: 提示トークンの候補を返す。`X-Proxy-Token` ヘッダーがあればそれだけ、無ければ `__pxy_auth` Cookie の値すべて。`Domain` や `Path` の違う同名の Cookie は並んで届くため、先頭だけを見ると、分離モードの切り替え前に発行したものなどが先に来たとき、解錠しても通らなくなる（#156）。
+- **`isAuthorized(headerValue, cookieHeader, config): boolean`**: `config` が `null`（無効）なら常に `true`。有効なら `presentedTokens(...)` のどれかが `tokensMatch` で一致するか。
 
 ### 解錠 UI・Cookie・リダイレクト（純粋関数）
 
-- **`buildAuthCookie(token: string, basePath: string): string`**: `__pxy_auth=<token>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる。`Secure` は TLS 終端構成（アプリは http で受ける）を壊さないため付けない（トランスポート層の責務）。
+- **`buildAuthCookie(token: string, basePath: string, domain?: string): string`**: 分離モードでは `domain` を渡し、`Domain` と `Secure` を付ける。それ以外は `__pxy_auth=<token>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる。`Secure` は TLS 終端構成（アプリは http で受ける）を壊さないため付けない（トランスポート層の責務）。
 - **`safeRedirectPath(raw: string | null, basePath: string): string`**: 解錠後の戻り先を検証する純粋関数。`/` 始まりかつ `//`（プロトコル相対）でないアプリ相対パスのみ通し、それ以外は `${basePath || ""}/` へフォールバック（オープンリダイレクト防止）。
 - **`unlockHtml(redirectTo: string, basePath: string, opts?: { error?: boolean }): string`**: トークン入力フォーム付き 401 ページ。フォームは `POST {basePath}/unlock`（ブラウザ送信 URL のため `BASE_PATH` を前置）、隠しフィールドに `redirect`（アプリ相対・`BASE_PATH` なし）を持つ。`opts.error` で不一致メッセージを表示。
 

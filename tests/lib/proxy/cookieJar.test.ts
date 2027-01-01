@@ -278,3 +278,14 @@ describe("CookieJar", () => {
     expect(jar.cookieHeader("s1", ORIGIN_B, 0)).toBe("gone=1");
   });
 });
+
+test("保存する Cookie が無ければセッションを作らず、使用中のものを追い出さない（#156）", () => {
+  const jar = new CookieJar();
+  const now = 1_000_000;
+  jar.store("used", "https://a.example/", ["sid=1"], now);
+  for (let i = 0; i < 10_001; i++) {
+    jar.store(`empty-${i}`, "https://a.example/", [], now + 1);
+  }
+  jar.store("other", "https://a.example/", ["sid=2"], now + 2);
+  expect(jar.cookieHeader("used", "https://a.example", now + 3)).toBe("sid=1");
+});

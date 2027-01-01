@@ -1,6 +1,7 @@
 import { parse } from "node-html-parser";
 import { buildProxyPath } from "./proxyPath";
 import { buildBrowsePath } from "./browsePath";
+import { homeUrl, type IsolationConfig } from "./isolation";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -119,14 +120,14 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-const ADDRESS_BAR_HTML = (currentUrl: string) =>
+const ADDRESS_BAR_HTML = (currentUrl: string, home = `${BASE_PATH}/`) =>
   `
 <div id="proxy-addressbar" style="position:fixed;top:0;left:0;right:0;z-index:99999;background:#1e1e2e;padding:6px 12px;display:flex;gap:8px;align-items:center;font-family:sans-serif;box-shadow:0 2px 4px rgba(0,0,0,.4)">
   <form onsubmit="(function(e){e.preventDefault();var v=e.target.querySelector('input').value;if(!v)return;window.location.href='${BASE_PATH}/browse?url='+encodeURIComponent(v.startsWith('http')?v:'https://'+v)})(event)" style="display:flex;flex:1;gap:8px">
     <input value="${escapeHtml(currentUrl)}" style="flex:1;padding:4px 10px;border:1px solid #555;border-radius:4px;background:#2a2a3e;color:#fff;font-size:14px" />
     <button type="submit" style="padding:4px 14px;background:#0070f3;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px">移動</button>
   </form>
-  <a href="${BASE_PATH}/" style="color:#aaa;font-size:13px;text-decoration:none">ホーム</a>
+  <a href="${home}" style="color:#aaa;font-size:13px;text-decoration:none">ホーム</a>
 </div>
 <div id="proxy-addressbar-spacer" style="height:44px"></div>
 <script>(function(){var b=document.getElementById('proxy-addressbar'),s=document.getElementById('proxy-addressbar-spacer');if(!b||!s)return;function f(){s.style.height=b.offsetHeight+'px';}f();addEventListener('resize',f);addEventListener('load',f);try{new MutationObserver(function(){try{var d=document,y=d.body;if(!y)return;if(!d.getElementById('proxy-addressbar')){y.insertBefore(b,y.firstChild);y.insertBefore(s,b.nextSibling);f();}else if(!d.getElementById('proxy-addressbar-spacer')){b.parentNode&&b.parentNode.insertBefore(s,b.nextSibling);f();}}catch(e){}}).observe(document.documentElement||document,{childList:true,subtree:true});}catch(e){}})();</script>`.trim();
@@ -839,6 +840,27 @@ const DOMAIN_SHIM_HTML = (hostname: string) =>
   `{configurable:true,get:function(){return ${JSON.stringify(hostname)};},set:function(){}});` +
   `}catch(_){}})()</script>`;
 
+// document.cookie へ代入する文字列から Domain 属性を除く純粋関数（注入スクリプトに埋め込む）。
+export function stripCookieDomain(cookie: string): string {
+  return cookie
+    .split(";")
+    .filter((part, i) => i === 0 || !/^\s*domain\s*(=|$)/i.test(part))
+    .join(";");
+}
+
+// 分離モード（#156）で、ページの JS が書く Cookie をそのサブドメインだけのものにするシム。
+// location.hostname から上位ドメインを求めて Domain に付けるスクリプト（解析タグなど）は、
+// プロキシの親ドメインへ書くことになり、ほかの中継先の JS から document.cookie で読める。
+// 仕様: docs/spec/features/proxy.md §サブドメインによる origin 分離（#156）
+const COOKIE_DOMAIN_SHIM_HTML =
+  `<script>(function(){try{var strip=${stripCookieDomain.toString()};` +
+  `var d=Object.getOwnPropertyDescriptor(Document.prototype,'cookie');` +
+  `if(d&&d.set){Object.defineProperty(Document.prototype,'cookie',{configurable:true,enumerable:d.enumerable,get:d.get,` +
+  `set:function(v){return d.set.call(this,strip(String(v)));}});}}catch(_){}` +
+  `try{var p=window.CookieStore&&CookieStore.prototype;['set','delete'].forEach(function(n){var o=p&&p[n];if(!o)return;` +
+  `p[n]=function(a){if(a&&typeof a==='object'){var c=Object.assign({},a);delete c.domain;return o.call(this,c);}return o.apply(this,arguments);};});}catch(_){}` +
+  `})()</script>`;
+
 function targetHostname(baseUrl: string): string {
   try {
     return new URL(baseUrl).hostname;
@@ -859,7 +881,12 @@ function injectAtHeadStart(html: string, snippet: string): string {
   return snippet + html;
 }
 
-export function rewriteHtml(html: string, baseUrl: string): string {
+// isolation は分離モードの設定（無効なら null）。
+export function rewriteHtml(
+  html: string,
+  baseUrl: string,
+  isolation: IsolationConfig | null = null
+): string {
   const root = parse(html);
 
   // <base href> は相対 URL 解決の基点を変えるため最初に処理する（#135）。
@@ -1020,7 +1047,10 @@ export function rewriteHtml(html: string, baseUrl: string): string {
   });
 
   const rewritten = root.toString();
-  const bar = ADDRESS_BAR_HTML(baseUrl);
+  const bar = ADDRESS_BAR_HTML(
+    baseUrl,
+    isolation ? homeUrl(isolation, `${BASE_PATH}/`) : undefined
+  );
   const withBody = rewritten.replace(
     /(<body[^>]*>)/i,
     `$1${bar}${GET_FORM_INTERCEPT_HTML}${CLICK_NAV_INTERCEPT_HTML}${SW_REGISTER_HTML}`
@@ -1031,7 +1061,9 @@ export function rewriteHtml(html: string, baseUrl: string): string {
   // ターゲットのホスト名が判明する場合のみ注入する。
   const hostname = targetHostname(baseUrl);
   const headInjection =
-    REQUEST_INTERCEPT_HTML + (hostname ? DOMAIN_SHIM_HTML(hostname) : "");
+    REQUEST_INTERCEPT_HTML +
+    (isolation ? COOKIE_DOMAIN_SHIM_HTML : "") +
+    (hostname ? DOMAIN_SHIM_HTML(hostname) : "");
   return injectAtHeadStart(withBody, headInjection);
 }
 

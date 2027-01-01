@@ -1,6 +1,11 @@
 import { NextRequest } from "next/server";
 import { htmlUiHeaders } from "@/lib/proxy/headers";
 import {
+  isolationConfigFromEnv,
+  isHomeHost,
+  homeUrl,
+} from "@/lib/proxy/isolation";
+import {
   proxyAuthConfigFromEnv,
   tokensMatch,
   buildAuthCookie,
@@ -26,6 +31,15 @@ function redirectResponse(location: string, setCookie?: string): Response {
   return new Response(null, { status: 303, headers });
 }
 
+// 分離モードでは、解錠画面を中継先と同じ origin で出さない（#156）。プロキシ自身のホスト以外に
+// 届いたら、そちらの画面へ送る。トークンは運ばない。
+function redirectToHome(req: NextRequest, redirect: string): Response | null {
+  const isolation = isolationConfigFromEnv();
+  if (!isolation || isHomeHost(req.headers.get("host"), isolation)) return null;
+  const query = new URLSearchParams({ redirect });
+  return redirectResponse(homeUrl(isolation, `${BASE_PATH}/unlock?${query}`));
+}
+
 export async function POST(req: NextRequest): Promise<Response> {
   const config = proxyAuthConfigFromEnv();
   const form = await req.formData().catch(() => null);
@@ -34,6 +48,9 @@ export async function POST(req: NextRequest): Promise<Response> {
       ? (form.get("redirect") as string)
       : null;
   const redirect = safeRedirectPath(redirectRaw, BASE_PATH);
+
+  const elsewhere = redirectToHome(req, redirect);
+  if (elsewhere) return elsewhere;
 
   // 認証無効（オープン）時は解錠の必要がないため、戻り先（既定はホーム）へ流す。
   if (config === null) return redirectResponse(redirect);
@@ -44,7 +61,10 @@ export async function POST(req: NextRequest): Promise<Response> {
       : null;
 
   if (tokensMatch(token, config.token)) {
-    return redirectResponse(redirect, buildAuthCookie(config.token, BASE_PATH));
+    return redirectResponse(
+      redirect,
+      buildAuthCookie(config.token, BASE_PATH, isolationConfigFromEnv()?.domain)
+    );
   }
 
   return new Response(unlockHtml(redirect, BASE_PATH, { error: true }), {
@@ -60,6 +80,8 @@ export function GET(req: NextRequest): Response {
     req.nextUrl.searchParams.get("redirect"),
     BASE_PATH
   );
+  const elsewhere = redirectToHome(req, redirect);
+  if (elsewhere) return elsewhere;
   if (config === null) return redirectResponse(redirect);
   return new Response(unlockHtml(redirect, BASE_PATH), {
     status: 200,
