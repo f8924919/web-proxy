@@ -60,3 +60,7 @@ jobs:
       # 本来 fail すべきビルドが通りうるため）。
       - name: Build (next build)
         run: npm run build
+
+      # 最小化した後でだけ壊れるもの（注入スクリプト）を、上のビルドで確かめる（#387）
+      - name: Built output (node --test)
+        run: npm run test:build

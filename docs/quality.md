@@ -14,7 +14,7 @@
 
 ## 確認コマンド
 
-- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`。CI の必須チェック `test` と同じ 6 つ。`build` は `.next` を作り直すので、ほかと並列にしない（`test` は `.next` を走査して落ち、`typecheck` は `.next/types` を読む）。残りは並列でよい。
+- `npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`、`npm run test:realm`、`npm run build`、`npm run test:build`。CI の必須チェック `test` と同じ 7 つ。`test:build` は `build` の成果物を調べるので、その後に動かす。`build` は `.next` を作り直すので、ほかと並列にしない（`test` は `.next` を走査して落ち、`typecheck` は `.next/types` を読む）。残りは並列でよい。
 - どれも、外部サイトへの実際の中継、実ブラウザでの描画、Service Worker の登録と横取りを通らない。
 - 実際の経路: `npm run dev` を起動し、`npm run debug:browser -- <URL>`。結果を `scripts/.debug-out/` に残す（Service Worker の要求は入らない。サーバーのログで見る）。
 - ブラウザティアの SSRF 遮断と認証情報の送り先: `npm run check:egress`（Linux 用）。
@@ -40,7 +40,7 @@
 ## 追加の検証や独立評価を行う変更
 
 - SSRF の遮断、認証、中継先の制限、Cookie・Authorization の送り先、CORS、クライアント IP の特定、レート・同時数・本文の大きさの上限、プロキシ自身の画面のヘッダーと HTML エスケープ、ログの伏せ字を変えたとき、独立評価を行う。
-- `src/lib/proxy/rewrite.ts`（注入するスクリプトを含む）か `public/sw.js` の挙動を変えたとき、その形を含むページを実際の経路で開く。サーバー側の書き換え、注入スクリプト、Service Worker のうち 2 つ以上に及ぶなら、独立評価も行う。
+- `src/lib/proxy/rewrite.ts`・`injectedHelpers.ts`（注入するスクリプト）か `public/sw.js` の挙動を変えたとき、その形を含むページを実際の経路で開く。サーバー側の書き換え、注入スクリプト、Service Worker のうち 2 つ以上に及ぶなら、独立評価も行う。
 - `egressFilter.ts` か、`browserFetch.ts` の起動・遮断・認証情報を変えたとき、`check:egress` を通す。
 - 実行時の依存（`undici`、`playwright`、`next`、`node-html-parser` など）を更新したとき、CI の成功だけを根拠にせず、ビルドして起動し、外部のページを 1 つ中継する。`undici` は 7 系に固定（8 系は全経路が 502 になった。#236）。`playwright` は `check:egress` を通し、`PROXY_BROWSER_MODE=on` で中継してログに `[proxy/browser-fallback]` が出ないことを見る（ブラウザが動かなくても、通常の中継に戻って 200 を返す）。
 - 開発用の依存だけの更新は、lockfile に実行時の依存の変更が混ざっていないことを見れば足りる。

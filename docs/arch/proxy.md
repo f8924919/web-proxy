@@ -26,6 +26,7 @@ src/
 │       ├── browserFetch.ts   # ヘッドレスブラウザ中継（ブラウザバック中継・ティア判定・Cookie ウォーミング）
 │       ├── egressFilter.ts   # 自前 Chromium の通信を検査するローカルプロキシ（出口フィルタ）
 │       ├── rewrite.ts        # HTML / CSS URL 書き換え（SW 登録・GET フォーム横取り（keydown(Enter)・絶対クロスオリジン action 含む。#164）・クリックナビ横取り（history.pushState/replaceState 上書き・Navigation API navigate 横取り含む。#172）・document.domain シム・実行時リクエスト横取りシム（pg() フォールバック含む。#172／動的挿入要素の src 横取り＝buildElementSrcRewrite 含む。#174）<script> 注入含む）
+│       ├── injectedHelpers.ts # 注入スクリプトに埋め込む純粋関数（1 つの関数にまとめて埋め込む。#387）
 │       ├── proxyPath.ts      # アセット中継 URL スキーム（パス反映）の組み立て・復元（純粋関数。#100）
 │       ├── browsePath.ts     # ブラウズ URL スキーム（パス反映）の組み立て・復元（純粋関数。#115）
 │       ├── relayAsset.ts     # アセット中継の共通処理（両 route が共有。中継・CORS・OPTIONS）
@@ -684,13 +685,23 @@ interface RbiBackend {
 
 `BASE_PATH` とパス反映プレフィックスは `action`/`window.location` から再利用することで保持される（スクリプト内で BASE_PATH を個別に組み立てない）。フォーム要素と無関係な `location.assign` / `history` 駆動の純粋な JS ナビゲーションは対象外。
 
+### 注入スクリプトへの純粋関数の埋め込み（#387）
+
+注入スクリプトの判定ロジックは `src/lib/proxy/injectedHelpers.ts` の純粋関数で、Jest からも同じものを呼ぶ。全部を 1 つの関数 `injectedHelpers()` の中に置き、それを丸ごと `toString()` して、各スクリプトの先頭で `var H=(…)();` として使う。
+
+- **まとめる理由**: 本番ビルドの最小化は、関数の名前と、その呼び出しを変える。1 つずつ埋め込むと、呼び出し側だけが新しい名前になり `ReferenceError` になる。まとめれば、名前の変更が埋め込む範囲の中で閉じる。返すオブジェクトのプロパティ名は変わらない。
+- **守ること**: `injectedHelpers` の中から、外側の変数・関数・import を参照しない。外れると `npm run test:build` が落ちる（入口ごとの代表だけを動かすので、通らない分岐の参照は見つからない）。
+- **採らなかった方法**: `experimental.serverMinification: false` は、変更は小さいが、Next.js の実験的な設定に正しさを預けることになる。
+- **代償**: 3 つのスクリプトが、それぞれ全関数を持つ。共有するには `window` に置く必要があり、中継したページから書き換えられる。
+- スクリプトを HTML へ差し込む `replace` には、置換を文字列ではなく関数で渡す。コードや URL に含まれる `$&` などが、置換の記号として解釈されるため。
+
 ### クライアント側ナビゲーション横取りスクリプト注入
 
 > 関連仕様: [プロキシ機能仕様 §クライアント側ナビゲーションの横取り](../spec/features/proxy.md#クライアント側ナビゲーションの横取り)
 
 `rewriteHtml` は `<body>` 直後（GET フォーム横取りに続けて）に、`<a>` クリックによるナビゲーションを横取りする `<script>`（`CLICK_NAV_INTERCEPT_HTML`）を注入する。サーバー側 `<a href>` 書き換えは初期 HTML を一度書き換えるだけで、(1) JS が動的描画したリンク（生の絶対/相対 URL）は対象外、(2) SPA（React 等）が `<a>` クリックを onClick ルーターで奪い `history.pushState` で遷移する、のいずれでも実サイトへ離脱するため、それを補う（#82）。`location` API はブラウザ仕様で改変不能（[機能仕様 §クライアント側ナビゲーションの横取り](../spec/features/proxy.md#クライアント側ナビゲーションの横取り)）なので、`<a>` クリックはフックではなく**クリックの主導権を奪う**方式を採る。一方 `history.pushState` / `history.replaceState` は `History.prototype` のメソッドで上書き可能なため、**同じ注入スクリプト内で両メソッドを上書き**して URL を書き換える（#172。下記）。
 
-振り向け先 URL の決定は純粋関数 **`buildClickNavDestination(href, pageUrl)`** に分離し、`GET_FORM_INTERCEPT_HTML` と同様 `toString()` で `<script>` に埋め込む（外部参照を持たず `URL` のみで完結）。同スクリプトは history（`buildClickNavDestination` 再利用）・Navigation API（純粋関数 **`buildNavApiRedirect(destUrl, pageUrl)`**）の横取りも担う（#172。下記）。
+振り向け先 URL の決定は純粋関数 **`buildClickNavDestination(href, pageUrl)`** に分離し、`<script>` に埋め込む（[§注入スクリプトへの純粋関数の埋め込み](#注入スクリプトへの純粋関数の埋め込み387)）。同スクリプトは history（`buildClickNavDestination` 再利用）・Navigation API（純粋関数 **`buildNavApiRedirect(destUrl, pageUrl)`**）の横取りも担う（#172。下記）。
 
 ```
 document に click を capture で委任（動的リンクにも効き、SPA の onClick より先に発火）:
@@ -752,7 +763,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 | `isProxyOwnPath(pathname, basePath)`                                | 横取りしてはいけないプロキシ自前ルート（`/browse`・`/api/proxy/*`・`/sw.js`・`/favicon.ico`・ホーム。`/_next/*` は自前扱いしない〔#178〕）か判定する（`public/sw.js` の同名関数と対の規則）                                                                          |
 | `buildRequestInterceptUrl(requestUrl, pageUrl, swOrigin, basePath)` | リクエスト URL を SW の `rewriteRequestUrl` と同一規則で `/api/proxy/<scheme>/<host>/<path>` へ書き換える。クロスオリジン絶対 URL はそのまま中継、同一オリジン非自前パスは閲覧ページからターゲット origin を復元して解決、自前ルート・非 http(s) は `null`（素通し） |
 
-- **共有ヘルパー**: ターゲット復元は既存の純粋関数 `extractBrowseTarget` を再利用する。`buildRequestInterceptUrl` / `isProxyOwnPath` / `extractBrowseTarget` を `toString()` で `<script>` に埋め込む（外部参照を持たず `URL` のみで完結）。
+- **共有ヘルパー**: ターゲット復元は既存の純粋関数 `extractBrowseTarget` を再利用する。`buildRequestInterceptUrl` などの埋め込み方は [§注入スクリプトへの純粋関数の埋め込み](#注入スクリプトへの純粋関数の埋め込み387)。
 - **SW との非競合**: シムの振り向け先（同一オリジンの `/api/proxy/...`）は SW が自前ルートと判定して素通しするため二重書き換えにならない。判定規則は `public/sw.js` と揃え、差分が出ないよう対で保守する（SW は `importScripts` 不可のためロジック共有はできず、両ファイルに同等実装を持つ）。
 - **fetch / XHR / sendBeacon の配線**: `fetch` シムは `input` が文字列・`URL`・`Request` のいずれでも URL を取り出して書き換える（`Request` は新 `Request` で再構築）。XHR シムは `open(method, url)` の `url` を書き換える。`navigator.sendBeacon` シム（#168）は第 1 引数 URL を書き換え、第 2 引数 `data` はそのまま委譲し、戻り値の `boolean` も元実装の結果を返す（`navigator` を `this` として呼ぶ）。`navigator.sendBeacon` が無い環境では上書きしない。いずれも非 GET のメソッド・ボディ・ヘッダーを保持する。書き換え不要（`null`）なら元の `fetch` / `open` / `sendBeacon` を素通しする。
 - **`pg()` フォールバック（browse コンテキスト喪失への耐性・#172）**: 注入時（`location` は閲覧ページ＝reflect 形式）の URL を `initPage` にキャッシュし、各書き換えで `pg()` を `pageUrl` として渡す。`pg()` は現 `location.href` が `extractBrowseTarget` でターゲットを復元できればそれを、できなければ（SPA の `location.replace('/')` 等で枠を外れた状態）`initPage` を返す。これにより `location` が枠を外れた後のルート相対リクエストも正しく中継される。完全ページ遷移時はシムが再注入され `initPage` も更新される。
@@ -768,7 +779,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `buildElementSrcRewrite(tagName, attr, value, rel, pageUrl, swOrigin, basePath)` | 要素 (tag, attr) 種別に応じて中継 URL を決める。`iframe[src]` は `buildClickNavDestination`（/browse）、それ以外のアセット（`video[poster]` 含む・#183）は `buildRequestInterceptUrl`（/api/proxy）、`srcset` は候補ごとに書き換え。対象外タグ・非リソース `link`・既に proxy 枠・復元不能は `null` |
 
-- **共有ヘルパー**: `buildRequestInterceptUrl`（/api/proxy）・`buildClickNavDestination`（/browse・`browseNavPrefix`/`buildBrowseDest`/`extractBrowseTarget` 依存）を `toString()` で同シムに埋め込む。`pg()` を fetch/XHR/sendBeacon と共有してターゲット origin を復元する。
+- **共有ヘルパー**: `buildRequestInterceptUrl`（/api/proxy）・`buildClickNavDestination`（/browse・`browseNavPrefix`/`buildBrowseDest`/`extractBrowseTarget` 依存）を同シムで使う。`pg()` を fetch/XHR/sendBeacon と共有してターゲット origin を復元する。
 - **横取り経路（重ねがけ）**: (1) 挿入メソッド（`Node.prototype.appendChild`/`insertBefore`/`replaceChild`、`Element.prototype.append`/`prepend`/`before`/`after`/`replaceWith`/`insertAdjacentElement`〔#180〕）で挿入ノード＋子孫を委譲前に書き換える（`<script>` は挿入時フェッチ＝主経路）、(2) `src`/`href`/`srcset`/`poster` プロパティ setter（#183）、(3) `Element.prototype.setAttribute`、(4) パーサ挿入（`insertAdjacentHTML`・`innerHTML`/`outerHTML` setter）の事前書き換え（#180。下記）、(5) `MutationObserver` バックストップ。いずれも `try/catch` で防御し、`buildElementSrcRewrite` が `null`（既に proxy 枠等）なら触らない（冪等）。
 - **パーサ挿入の事前書き換え（#180）**: HTML 文字列を**フック前の元 `innerHTML` descriptor** で inert な `<template>` に解析し（template 内容は解析時フェッチなし）、`rwTree` 相当でサブツリーを書き換え、元 getter でシリアライズした文字列を元実装へ委譲する（再帰防止のため template 操作は元 descriptor 経由）。書き換えが 1 件も無ければ元の文字列をそのまま委譲する（ラウンドトリップ差異を持ち込まない）。接続済みサブツリーへのパーサ挿入は解析時に書き換え前 URL のフェッチが開始されるため、`MutationObserver` の事後補正では初回ロードの SW ギャップ中に離脱していた（#180。実測: GitHub テーマ CSS・Qiita スタイルシートの CDN 直行）。
 - **`<script>` / `<link>` の SRI 除去**: `script[src]` / `link[href]` を書き換える際は `integrity`/`crossorigin` を除去する（サーバー側書き換えと同じ。/api/proxy 経由でハッシュ不一致ブロックを防ぐ。#188）。
@@ -1096,7 +1107,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 - **`browseGuards`（`browseRelay.ts`）**: 先頭でレート制限より前に認証を検査し、未認証なら `unlockHtml` を `401`（`htmlUiHeaders` で `X-Frame-Options: DENY`）で返す。`redirect` は `req.nextUrl.pathname + search`（アプリ相対）。
 - **`relayAsset`（`relayAsset.ts`）**: 入口で未認証なら `401`（プレーン）。レート制限・同時接続スロットを消費する前に弾く。
 - **`/unlock`（`src/app/unlock/route.ts`）**: `POST` は `token` / `redirect` を読み、`tokensMatch` で検証。一致なら `Set-Cookie: buildAuthCookie(...)` 付きで `safeRedirectPath(redirect)`（`BASE_PATH` なしのアプリ相対 Location。リバースプロキシが prefix を再付加するため。#74）へ `303`。不一致は `unlockHtml(..., { error: true })` を `401`。`GET` は手動解錠用にフォーム（`200`）を返す。認証無効時はホームへ `303`。
-- **SW / 横取りシム carve-out**: `isProxyOwnPath`（`rewrite.ts`）と `public/sw.js` の対の関数に `/unlock` を自前ルートとして追加し、フォーム POST が `/api/proxy` へ書き換えられないようにする。
+- **SW / 横取りシム carve-out**: `isProxyOwnPath`（`injectedHelpers.ts`）と `public/sw.js` の対の関数に `/unlock` を自前ルートとして追加し、フォーム POST が `/api/proxy` へ書き換えられないようにする。
 
 ### 制約
 

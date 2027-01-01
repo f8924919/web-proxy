@@ -5,6 +5,12 @@ import {
   rewriteHtml,
   rewriteCss,
   rewriteSrcset,
+  noUrlBrowseHtml,
+  escapeHtml,
+} from "@/lib/proxy/rewrite";
+import { injectedHelpers } from "@/lib/proxy/injectedHelpers";
+
+const {
   buildGetFormDestination,
   buildClickNavDestination,
   buildNavApiRedirect,
@@ -12,12 +18,10 @@ import {
   browseNavPrefix,
   extractBrowseTarget,
   buildBrowseDest,
-  noUrlBrowseHtml,
   isProxyOwnPath,
   buildRequestInterceptUrl,
   fetchInputUrl,
-  escapeHtml,
-} from "@/lib/proxy/rewrite";
+} = injectedHelpers();
 
 const BASE = "https://example.com";
 
@@ -92,22 +96,31 @@ describe("rewriteHtml", () => {
     test("url を持たない純粋な遅延 refresh は書き換えない", () => {
       const html = `<meta http-equiv="refresh" content="5">`;
       const result = rewriteHtml(html, BASE);
-      expect(result).toContain(`content="5"`);
-      expect(result).not.toContain("/browse?url=");
+      expect(result).toContain(html);
     });
 
     test("http(s) に解決されない url（mailto 等）は書き換えない", () => {
       const html = `<meta http-equiv="refresh" content="0;url=mailto:a@example.com">`;
       const result = rewriteHtml(html, BASE);
-      expect(result).toContain("mailto:a@example.com");
-      expect(result).not.toContain("/browse?url=");
+      expect(result).toContain(html);
     });
 
     test("refresh 以外の http-equiv は対象外", () => {
       const html = `<meta http-equiv="content-type" content="text/html;url=/x">`;
       const result = rewriteHtml(html, BASE);
-      expect(result).not.toContain("/browse?url=");
+      expect(result).toContain(html);
     });
+  });
+
+  test("URL に含まれる $& を、注入時の置換の記号として扱わない（#387）", () => {
+    const result = rewriteHtml(
+      "<html><head></head><body></body></html>",
+      "https://a$&b.example/?x=$&y=1"
+    );
+    expect(result).toContain('value="https://a$&amp;b.example/?x=$&amp;y=1"');
+    expect(result).toContain('return "a$&b.example"');
+    expect(result.match(/<head>/g)).toHaveLength(1);
+    expect(result.match(/<body>/g)).toHaveLength(1);
   });
 
   describe("静的アセット → /api/proxy", () => {
