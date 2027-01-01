@@ -104,20 +104,32 @@ ${BASE_PATH}/browse/<scheme>/<host>/<targetPath><?targetQuery>
 
 相対パスはターゲットサイトのオリジンを基準に絶対 URL へ変換し、いずれも上記 §プロキシ URL スキームのパス反映形式へ書き換える。ナビゲーション系（`<a>` / `<form>`）は `/browse/<scheme>/<host>/<path>`（#115）、アセット系（`<img>` / `<link>` / `<script>` / `srcset`）は `/api/proxy/<scheme>/<host>/<path>`（#100）。
 
-| 対象タグ / 属性                    | 遷移先ルート                                    | 理由                                                                                                                                                  |
-| ---------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<a href>`                         | `/browse/<scheme>/<host>/<path>`（パス反映）    | リンク先もブラウズ画面で開く（#115）                                                                                                                  |
-| `<form action>`                    | `/browse/<scheme>/<host>/<path>`（パス反映）    | フォーム送信もプロキシ経由（GET は下記スクリプトで補完）                                                                                              |
-| `<iframe src>`                     | `/browse/<scheme>/<host>/<path>`（パス反映）    | 埋め込みページもブラウズ画面で開く（枠外離脱防止・#135）                                                                                              |
-| `<img src>`                        | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | 透過中継（UI 不要）                                                                                                                                   |
-| `<video src>` / `<audio src>`      | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | メディアの透過中継（#135）                                                                                                                            |
-| `<video poster>`                   | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | ポスター画像の透過中継。未書き換えだと SW ギャップ中に素の URL へ直接ロード＝離脱し、プロトコル相対値では http/https の二重リクエストにもなる（#183） |
-| `<source src>`                     | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | `<picture>`／`<video>`／`<audio>` 内ソースの透過中継                                                                                                  |
-| `<img srcset>` / `<source srcset>` | 各候補 URL をパス反映形式                       | 透過中継（記述子 `1x` / `2x` / `640w` 等は保持。下記参照）                                                                                            |
-| `<link href>`                      | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | 透過中継（`rel` により書き換え / 削除 / 維持を分ける。下記 §`<link>` の rel 別取り扱い）                                                              |
-| `<script src>`                     | `/api/proxy/<scheme>/<host>/<path>`（パス反映） | 透過中継                                                                                                                                              |
+| 対象タグ / 属性                                                                                           | 遷移先ルート                                          | 理由                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `<a href>`                                                                                                | `/browse/<scheme>/<host>/<path>`（パス反映）          | リンク先もブラウズ画面で開く（#115）                                                                                                                                     |
+| `<form action>`                                                                                           | `/browse/<scheme>/<host>/<path>`（パス反映）          | フォーム送信もプロキシ経由（GET は下記スクリプトで補完）                                                                                                                 |
+| `<iframe src>`                                                                                            | `/browse/<scheme>/<host>/<path>`（パス反映）          | 埋め込みページもブラウズ画面で開く（枠外離脱防止・#135）                                                                                                                 |
+| `<object data>` / `<embed src>`                                                                           | 画像は `/api/proxy/…`、ほかは `/browse/…`（パス反映） | SW は object / embed の取得を横取りできないので、未書き換えだと毎回実サイトへ直接取りに行く（下記 [§`<object>` / `<embed>` の送り先](#object--embed-の送り先391)。#391） |
+| `<img src>`                                                                                               | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | 透過中継（UI 不要）                                                                                                                                                      |
+| `<video src>` / `<audio src>`                                                                             | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | メディアの透過中継（#135）                                                                                                                                               |
+| `<video poster>`                                                                                          | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | ポスター画像の透過中継。未書き換えだと SW ギャップ中に素の URL へ直接ロード＝離脱し、プロトコル相対値では http/https の二重リクエストにもなる（#183）                    |
+| `<source src>`                                                                                            | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | `<picture>`／`<video>`／`<audio>` 内ソースの透過中継                                                                                                                     |
+| `<img srcset>` / `<source srcset>`                                                                        | 各候補 URL をパス反映形式                             | 透過中継（記述子 `1x` / `2x` / `640w` 等は保持。下記参照）                                                                                                               |
+| `<link href>`                                                                                             | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | 透過中継（`rel` により書き換え / 削除 / 維持を分ける。下記 §`<link>` の rel 別取り扱い）                                                                                 |
+| `<script src>`                                                                                            | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | 透過中継                                                                                                                                                                 |
+| `<input type="image" src>` / SVG `<image href>`・`<image xlink:href>` / `<body>`・表の要素の `background` | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | 画像の透過中継。未書き換えだと SW ギャップ中に実サイトへ直接ロードする（#391）                                                                                           |
+| `style` 属性の `url()`                                                                                    | `/api/proxy/<scheme>/<host>/<path>`（パス反映）       | 背景画像などの透過中継（下記 [§CSS URL 書き換え](#css-url-書き換え)。#391）                                                                                              |
 
+> http(s) の URL として解決できない値（`https://`、`http://[CDN]/…` など）は、どの属性・CSS でも元の記述のまま残し、ページの表示を続ける（#391）。
+>
 > パス反映形式の組み立て・`%2F`／非 ASCII の percent-encoding 保持は上記 §プロキシ URL スキーム（パス反映）を参照。
+
+### `<object>` / `<embed>` の送り先（#391）
+
+- **基本は `/browse`**: 中身が HTML の場合も書き換えて返すため、`<iframe>` と同じ経路にする。
+- **画像は `/api/proxy`**: `type` が `image/*` か、`type` が無くパスの拡張子が画像のものは、`<img>` と同じ素材として中継する。`/browse` では、分離モードで別サイトの画像をブラウザが拒み（`Cross-Origin-Resource-Policy`）、ナビゲーションループの検出が同じ画像の並びを止めるため。
+- **SVG は、分離モードでは `/browse`**: SVG は文書として開かれ、素材に付く `Content-Security-Policy: sandbox` があると、中のスクリプトや、ページからの操作が動かない。
+- **既知の制限**: `type` が無く、拡張子からも画像と分からない URL は `/browse` になる。分離モードで別サイトの画像なら、拡張子が無いものは枠が画像の大きさにならず、未知の画像の拡張子のものは表示されない（Chromium で確認）。`/browse` になるものは、`<iframe>` と同じくループ検出とページ用のレート上限に数えられる。
 
 ### `<link>` の rel 別取り扱い（#189）
 
@@ -331,8 +343,10 @@ url("/api/proxy/<scheme>/<host>/<path>")
 
 `@import` も同様にパス反映形式（[§プロキシ URL スキーム](#プロキシ-url-スキームパス反映)）へ変換する。
 
-- **インライン `<style>` の書き換え（#185）**: `rewriteHtml` が `<style>` 要素のテキストに fetch した CSS と同一規則（`rewriteCss`）を適用する。未書き換えだと、絶対 / プロトコル相対の `url()` 参照が初回ロードの SW ギャップ中に素の URL へ直接ロード＝プロキシ離脱する（実測: en.wikipedia.org のインライン `<style>` 内 `url("//upload.wikimedia.org/...")`）。`data:` 等の非 http(s) URL は素通しする（`assetUrl` の既存挙動）。
-- **既知の制限**: `style` **属性**（インラインスタイル）の `url()` と、JS による動的なスタイル設定（`element.style.*` / CSSOM 操作）は対象外（SW 制御確立後は SW が横取りする。[§動的挿入要素の src 横取り](#動的挿入要素の-src-横取りsw-非依存174) のスコープ外記述と整合）。
+- **インライン `<style>` の書き換え（#185）**: `rewriteHtml` が `<style>` 要素のテキストに fetch した CSS と同一規則（`rewriteCss`）を適用する。未書き換えだと、絶対 / プロトコル相対の `url()` 参照が初回ロードの SW ギャップ中に素の URL へ直接ロード＝プロキシ離脱する（実測: en.wikipedia.org のインライン `<style>` 内 `url("//upload.wikimedia.org/...")`）。`data:` 等の非 http(s) URL は素通しする。
+- **`style` 属性の書き換え（#391）**: `style` 属性の `url()` にも同じ規則を適用する。未書き換えだと、絶対 URL は初回ロードの SW ギャップ中に実サイトへ直接ロードし（実測: Yahoo! JAPAN、GitHub）、ルート相対の URL（`/a.png`）はプロキシ直下への 404 になる。JS が後から値を埋めるひな形（`{{x}}`・`${x}`・`<%= x %>` を含む値）は、元の記述のまま残す。
+- **`url()` の読み取り**: 括弧の内側の空白、大文字の `URL(`、引用符の中の空白や括弧、CSS のエスケープ（`\3a` など）を含む書き方も書き換える。`url(#id)`（ページ内の SVG への参照） と、http(s) に解決されない URL（`data:` など）は、元の記述のまま残す（#391）。
+- **既知の制限**: JS による動的なスタイル設定（`element.style.*`、`innerHTML` で足した `style` 属性や `<style>`、CSSOM 操作）は対象外で、SW ギャップ中は実サイトへ直接ロードする（実測: ニコニコ動画。SW 制御確立後は SW が横取りする。[§動的挿入要素の src 横取り](#動的挿入要素の-src-横取りsw-非依存174) のスコープ外記述と整合）。JS が作る空の iframe の中の画像は、SW の制御下でも横取りできない。`image-set("…")` のように `url()` を使わない書き方、SVG の `<feImage>`、SVG の外の `<image src>` も対象外。
 
 ---
 
