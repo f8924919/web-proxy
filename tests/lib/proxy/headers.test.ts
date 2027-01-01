@@ -299,6 +299,71 @@ describe("relayRequestHeaders", () => {
     expect(result["content-type"]).toBe("application/json");
   });
 
+  // #388: プロキシ自身のトークンと、前段が付ける利用者の情報。
+  test.each([
+    ["X-Proxy-Token", "secret"],
+    ["CF-Connecting-IP", "203.0.113.1"],
+    ["CF-Connecting-IPv6", "2001:db8::1"],
+    ["CF-Pseudo-IPv4", "240.0.0.1"],
+    ["CF-IPCountry", "JP"],
+    ["CF-Ray", "0123456789abcdef-NRT"],
+    ["CF-Access-Jwt-Assertion", "header.payload.signature"],
+    ["CF-Access-Authenticated-User-Email", "user@example.com"],
+    ["CF-Access-Client-Secret", "secret"],
+    ["CDN-Loop", "cloudflare"],
+    ["True-Client-IP", "203.0.113.1"],
+    ["X-Client-IP", "203.0.113.1"],
+    ["X-Cluster-Client-IP", "203.0.113.1"],
+    ["Fastly-Client-IP", "203.0.113.1"],
+    ["Fly-Client-IP", "203.0.113.1"],
+    ["DO-Connecting-IP", "203.0.113.1"],
+    ["X-Azure-ClientIP", "203.0.113.1"],
+    ["X-Azure-SocketIP", "203.0.113.1"],
+    ["X-Envoy-External-Address", "203.0.113.1"],
+    ["X-Original-Forwarded-For", "203.0.113.1"],
+    ["X-Forwarded-Email", "user@example.com"],
+    ["X-Forwarded-Access-Token", "secret"],
+    ["Via", "1.1 proxy.example"],
+  ])("%s を転送しない（#388）", (name, value) => {
+    const headers = new Headers({ [name]: value, "x-keep": "1" });
+    expect(relayRequestHeaders(headers, ORIGIN_A, "")).toEqual({
+      "x-keep": "1",
+    });
+    expect(forwardableRequestHeaders(headers, ORIGIN_A, "")).toEqual({});
+  });
+
+  test("PROXY_TRUSTED_IP_HEADER で指定したヘッダーを転送しない（#388）", () => {
+    const headers = new Headers({ "X-My-Edge-IP": "203.0.113.1" });
+    const saved = process.env.PROXY_TRUSTED_IP_HEADER;
+    try {
+      delete process.env.PROXY_TRUSTED_IP_HEADER;
+      expect(relayRequestHeaders(headers, ORIGIN_A, "")).toEqual({
+        "x-my-edge-ip": "203.0.113.1",
+      });
+      process.env.PROXY_TRUSTED_IP_HEADER = "X-My-Edge-IP";
+      expect(relayRequestHeaders(headers, ORIGIN_A, "")).toEqual({});
+    } finally {
+      if (saved === undefined) delete process.env.PROXY_TRUSTED_IP_HEADER;
+      else process.env.PROXY_TRUSTED_IP_HEADER = saved;
+    }
+  });
+
+  // 中継先のページが自分で付けるヘッダーまで落とすと、サイトの API が動かなくなる。
+  test.each([
+    ["x-csrf-token", "tok"],
+    ["x-requested-with", "XMLHttpRequest"],
+    ["x-client-version", "1.2.3"],
+    ["x-token", "t"],
+    ["cf-challenge", "abc"],
+    ["cf-chl", "abc"],
+    ["cf-chl-ra", "0"],
+    ["cf-turnstile-response", "abc"],
+  ])("ページが付ける %s は転送する（#388）", (name, value) => {
+    expect(
+      relayRequestHeaders(new Headers({ [name]: value }), ORIGIN_A, "")
+    ).toEqual({ [name]: value });
+  });
+
   test("プロキシ文脈を漏らす origin / referer は転送しない（#27）", () => {
     const headers = new Headers({
       origin: "https://proxy.example",

@@ -1,4 +1,9 @@
+import { AUTH_HEADER_NAME } from "@/lib/proxy/auth";
 import { targetFromBrowsePath } from "@/lib/proxy/browsePath";
+import {
+  clientIpConfigFromEnv,
+  type ClientIpConfig,
+} from "@/lib/proxy/clientIp";
 import { targetFromProxyPath, buildProxyPath } from "@/lib/proxy/proxyPath";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
@@ -215,6 +220,8 @@ export function forwardableRequestHeaders(
 // 自動付与する経路情報で、転送するとプロキシ自身のホスト名・クライアント IP がターゲットへ
 // 漏れるうえ、X-Forwarded-Host は上流のホスト検証（Rails HostAuthorization 等）に
 // 引っかかり 403 を招くため除外する（#198。note.com が 403 "Host is not allowed" を返す事例）。
+// X-Proxy-Token（値は PROXY_AUTH_TOKEN そのもの）と、CDN や認証プロキシが付ける利用者の IP・
+// 身元も、中継先へ渡さない（#388）。
 const RELAY_BLOCKED_REQUEST_HEADERS = new Set([
   "host",
   "connection",
@@ -230,13 +237,40 @@ const RELAY_BLOCKED_REQUEST_HEADERS = new Set([
   "origin",
   "referer",
   "cookie",
-  "x-forwarded-host",
-  "x-forwarded-for",
-  "x-forwarded-proto",
-  "x-forwarded-port",
   "forwarded",
+  "via",
+  "cdn-loop",
+  AUTH_HEADER_NAME,
   "x-real-ip",
+  "x-client-ip",
+  "x-cluster-client-ip",
+  "x-original-forwarded-for",
+  "true-client-ip",
+  "fastly-client-ip",
+  "fly-client-ip",
+  "do-connecting-ip",
+  "x-azure-clientip",
+  "x-azure-socketip",
+  "x-envoy-external-address",
 ]);
+
+// 前段が付けるヘッダーのうち、種類が多く増えうるもの。名前を並べると漏れるので接頭辞で除く。
+// cf-: 利用者の IP（cf-connecting-ip）、位置、Cloudflare Access の身元（cf-access-*）。
+const RELAY_BLOCKED_REQUEST_HEADER_PREFIXES = ["x-forwarded-", "cf-"];
+// 例外: 前段ではなく、ページの JS が付けるもの（Cloudflare のチャレンジと Turnstile の結果）。
+const CF_PAGE_HEADER = /^cf-(chl|challenge|turnstile)(-|$)/;
+
+function isBlockedRelayHeader(
+  lowerName: string,
+  trustedIpHeader: string | null
+): boolean {
+  if (lowerName === trustedIpHeader) return true;
+  if (RELAY_BLOCKED_REQUEST_HEADERS.has(lowerName)) return true;
+  if (CF_PAGE_HEADER.test(lowerName)) return false;
+  return RELAY_BLOCKED_REQUEST_HEADER_PREFIXES.some((prefix) =>
+    lowerName.startsWith(prefix)
+  );
+}
 
 // SW が /api/proxy へ振り向けた非 GET 中継向けに、リクエストヘッダーを
 // 拒否リスト方式で広めに転送する純粋関数。Content-Type / Authorization /
@@ -244,17 +278,19 @@ const RELAY_BLOCKED_REQUEST_HEADERS = new Set([
 // Cookie はブラウザ受信分を使わず、呼び出し側が cookieJar から復元した jarCookie
 // （空文字なら付けない）を載せる（#151 Phase 1）。Authorization は中継元 origin
 // （Referer から復元）が宛先 targetOrigin と一致する場合のみ転送する（authorizationAllowed。#136）。
+// PROXY_TRUSTED_IP_HEADER で指定したヘッダーも、利用者の IP なので転送しない（#388）。
 // 仕様: docs/spec/features/proxy.md §CORS プリフライト対応 / §サイト間 Cookie アイソレーション / §Authorization のオリジンスコープ
 export function relayRequestHeaders(
   incoming: Headers,
   targetOrigin: string,
-  jarCookie: string
+  jarCookie: string,
+  { trustedHeader }: ClientIpConfig = clientIpConfigFromEnv()
 ): Record<string, string> {
   const result: Record<string, string> = {};
   if (jarCookie) result.cookie = jarCookie;
   incoming.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (RELAY_BLOCKED_REQUEST_HEADERS.has(lower)) return;
+    if (isBlockedRelayHeader(lower, trustedHeader)) return;
     if (lower === "authorization") {
       // Authorization は中継元 origin が宛先と一致する場合のみ転送する（#136）。
       if (authorizationAllowed(incoming, targetOrigin)) result[name] = value;
