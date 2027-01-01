@@ -6,19 +6,15 @@ import { homeUrl, type IsolationConfig } from "./isolation";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
-function resolve(href: string, base: string): string {
-  try {
-    return new URL(href, base).href;
-  } catch {
-    return href;
-  }
+// http(s) の URL へ解決する。解決できない、または別のスキームなら null。
+function resolveHttp(href: string, base: string): string | null {
+  const url = URL.canParse(href, base) ? new URL(href, base) : null;
+  return url && /^https?:$/.test(url.protocol) ? url.href : null;
 }
 
 function browseUrl(href: string, base: string): string {
-  const resolved = resolve(href, base);
-  if (!resolved.startsWith("http://") && !resolved.startsWith("https://")) {
-    return resolved;
-  }
+  const resolved = resolveHttp(href, base);
+  if (resolved === null) return href;
   // パス反映ナビ形式（/browse/<scheme>/<host>/<path>）。閲覧ページの location が
   // ターゲットを反映し、SPA が location を読んで再構築するリンクが proxy 専用
   // パラメータ（url=）で汚染されないようにする（#115）。
@@ -47,11 +43,17 @@ export function rewriteMetaRefreshContent(
   );
 }
 
+// http(s) の取得を起こす URL か。ページ内参照（#id）は除く。
+function isFetchedUrl(href: string, base: string): boolean {
+  return !href.startsWith("#") && resolveHttp(href, base) !== null;
+}
+
+// ページの JS が後から値を埋めるひな形（{{x}} / ${x} / <%= x %>）。URL に変えると壊れる。
+const TEMPLATE_PLACEHOLDER = /\{\{|\$\{|<%/;
+
 function assetUrl(href: string, base: string): string {
-  const resolved = resolve(href, base);
-  if (!resolved.startsWith("http://") && !resolved.startsWith("https://")) {
-    return resolved;
-  }
+  const resolved = resolveHttp(href, base);
+  if (resolved === null) return href;
   // パス反映形式（/api/proxy/<scheme>/<host>/<path>）。ランタイム相対 import が
   // ブラウザ上で正しく解決されるようにする（#100）。
   // 仕様: docs/spec/features/proxy.md §プロキシ URL スキーム（パス反映）
@@ -425,6 +427,55 @@ function injectAtHeadStart(html: string, snippet: string): string {
   return snippet + html;
 }
 
+interface UrlAttributeRule {
+  names: string[];
+  toProxy: (
+    href: string,
+    base: string,
+    type: string,
+    isolated: boolean
+  ) => string;
+  onlyType?: RegExp;
+}
+
+// <object> / <embed> の送り先。中身が HTML でも書き換えて返せるよう <iframe> と同じ /browse を
+// 基本とし、画像と分かるものは <img> と同じ素材として中継する。/browse のままだと、分離モードでは
+// 別サイトの画像をブラウザが CORP で拒み、通常モードでもループ検出が同じ画像の並びを止める。
+// SVG は文書として開かれるため、分離モードでは素材に付く sandbox を避けて /browse にする。
+function embeddedUrl(
+  href: string,
+  base: string,
+  type: string,
+  isolated: boolean
+): string {
+  const resolved = resolveHttp(href, base);
+  if (resolved === null) return href;
+  const kind = type
+    ? /^image\/([\w.+-]+)/i.exec(type)?.[1]
+    : /\.(png|apng|jpe?g|jfif|pjpe?g|pjp|gif|webp|avif|bmp|ico|svg)$/i.exec(
+        new URL(resolved).pathname
+      )?.[1];
+  const asAsset = kind && !(isolated && /^svg/i.test(kind));
+  return asAsset ? assetUrl(href, base) : browseUrl(href, base);
+}
+
+// 要素ごとの、読み込みを起こす属性（#391）。
+// - object / embed: SW は object / embed の取得を横取りできない（仕様）ため、ここで書き換えないと 2 回目
+//   以降の訪問でも実サイトへ直接取りに行く。
+// - background: body と表の要素だけが画像として扱う。
+const URL_ATTRIBUTES = new Map<string, UrlAttributeRule>([
+  ["object", { names: ["data"], toProxy: embeddedUrl }],
+  ["embed", { names: ["src"], toProxy: embeddedUrl }],
+  ["input", { names: ["src"], toProxy: assetUrl, onlyType: /^image$/i }],
+  ["image", { names: ["href", "xlink:href"], toProxy: assetUrl }],
+  ...["body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"].map(
+    (tag): [string, UrlAttributeRule] => [
+      tag,
+      { names: ["background"], toProxy: assetUrl },
+    ]
+  ),
+]);
+
 // isolation は分離モードの設定（無効なら null）。
 export function rewriteHtml(
   html: string,
@@ -443,10 +494,7 @@ export function rewriteHtml(
   let effectiveBase = baseUrl;
   const firstBaseHref = root.querySelector("base[href]")?.getAttribute("href");
   if (firstBaseHref) {
-    const resolved = resolve(firstBaseHref, baseUrl);
-    if (resolved.startsWith("http://") || resolved.startsWith("https://")) {
-      effectiveBase = resolved;
-    }
+    effectiveBase = resolveHttp(firstBaseHref, baseUrl) ?? baseUrl;
   }
   root.querySelectorAll("base[href]").forEach((el) => {
     el.removeAttribute("href");
@@ -582,12 +630,39 @@ export function rewriteHtml(
   // インライン <style> のテキストへ fetch した CSS と同一規則（rewriteCss）を適用する（#185）。
   // 未書き換えだと絶対 / プロトコル相対の url() が初回ロードの SW ギャップ中に素の URL へ
   // 直接ロード＝プロキシ離脱する。テキストノードの rawText を直接差し替え、CSS 中の
-  // < 等を HTML として再解釈させない（style 属性・CSSOM 動的操作は対象外）。
+  // < 等を HTML として再解釈させない（CSSOM 動的操作は対象外）。
   root.querySelectorAll("style").forEach((el) => {
     const node = el.firstChild as { rawText?: string } | undefined;
     if (!node || typeof node.rawText !== "string" || !node.rawText) return;
     const rewrittenCss = rewriteCss(node.rawText, effectiveBase);
     if (rewrittenCss !== node.rawText) node.rawText = rewrittenCss;
+  });
+
+  // style 属性と、URL_ATTRIBUTES の属性（#391）。要素が多いページで属性の解析を繰り返さない
+  // よう、1 回の走査にまとめ、"url" を含まない要素では style を読まない。
+  root.getElementsByTagName("*").forEach((el) => {
+    // setAttribute は & をエスケープしないので、クエリの &copy などが文字実体参照として
+    // 読まれないよう先に直す。
+    const set = (name: string, value: string) =>
+      el.setAttribute(name, value.replace(/&/g, "&amp;"));
+    const rule = URL_ATTRIBUTES.get(el.rawTagName.toLowerCase());
+    for (const name of rule?.names ?? []) {
+      const value = el.getAttribute(name)?.trim();
+      if (!rule || !value || TEMPLATE_PLACEHOLDER.test(value)) continue;
+      if (!isFetchedUrl(value, effectiveBase)) continue;
+      const type = el.getAttribute("type")?.trim() ?? "";
+      if (rule.onlyType && !rule.onlyType.test(type)) continue;
+      set(name, rule.toProxy(value, effectiveBase, type, isolation !== null));
+    }
+    if (!/url/i.test(el.rawAttrs)) return;
+    const style = el.getAttribute("style");
+    if (!style) return;
+    const rewrittenStyle = rewriteCss(
+      style,
+      effectiveBase,
+      TEMPLATE_PLACEHOLDER
+    );
+    if (rewrittenStyle !== style) set("style", rewrittenStyle);
   });
 
   const rewritten = root.toString();
@@ -612,11 +687,44 @@ export function rewriteHtml(
   return injectAtHeadStart(withBody, headInjection);
 }
 
-export function rewriteCss(css: string, baseUrl: string): string {
+// url( "…" ) / url( '…' ) / url( … )。中身は CSS のエスケープを含み得る。
+// 信頼できない CSS に当てるため、同じ文字列を複数の選択肢で読めないようにする（読めると
+// 閉じない url( で処理時間が指数的に増える）。16 進エスケープは、続く空白を含むときだけ別に扱う。
+// また、1 文字ずつの選択の繰り返しにすると、数 MB の data: URL でスタックがあふれるため、
+// エスケープ以外はまとめて読む。
+const CSS_URL =
+  /url\(\s*(?:"([^"\\\n]*(?:\\[^\n][^"\\\n]*)*)"|'([^'\\\n]*(?:\\[^\n][^'\\\n]*)*)'|((?:[^"'()\\\s]|\\[0-9a-f]{1,6}\s|\\[^\n])[^"'()\\\s]*(?:\\(?:[0-9a-f]{1,6}\s|[^\n])[^"'()\\\s]*)*))\s*\)/gi;
+
+// CSS のエスケープ（\3a や \( など）を元の文字へ戻す。
+function unescapeCss(value: string): string {
+  return value.replace(
+    /\\(?:([0-9a-f]{1,6})\s?|([^\n]))/gi,
+    (_, hex: string | undefined, char: string) => {
+      if (!hex) return char;
+      const code = parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "\ufffd";
+    }
+  );
+}
+
+// skip に当たる url() は元の記述のまま残す（HTML の属性に書かれた JS のひな形など）。
+export function rewriteCss(
+  css: string,
+  baseUrl: string,
+  skip?: RegExp
+): string {
   return css
-    .replace(/url\((['"]?)([^'")\s]+)\1\)/g, (_, q, href) => {
-      void q;
-      return `url("${assetUrl(href, baseUrl)}")`;
+    .replace(CSS_URL, (whole, dq?: string, sq?: string, bare?: string) => {
+      const raw = dq ?? sq ?? bare ?? "";
+      // data: は数 MB になり得るので、ほかの処理をする前に返す。
+      if (/^\s*data:/i.test(raw) || skip?.test(raw)) return whole;
+      const href = unescapeCss(raw).trim();
+      // #id はページ内の SVG（塗り・フィルター等）への参照で、URL に変えると効かなくなる。
+      if (!href || !isFetchedUrl(href, baseUrl)) return whole;
+      // クエリとフラグメントの \ は URL の正規化で残る。CSS の文字列を閉じ損ねないよう戻す。
+      return `url("${assetUrl(href, baseUrl).replace(/["\\]/g, "\\$&")}")`;
     })
     .replace(/@import\s+(['"])([^'"]+)\1/g, (_, q, href) => {
       void q;

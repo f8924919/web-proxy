@@ -1,6 +1,7 @@
 /** @jest-environment node */
 // 仕様: docs/spec/features/proxy.md §HTML 書き換え / §CSS URL 書き換え / §url 未指定時の案内ページ
 
+import { parse } from "node-html-parser";
 import {
   rewriteHtml,
   rewriteCss,
@@ -208,7 +209,7 @@ describe("rewriteHtml", () => {
     test("data: URL は書き換えない", () => {
       const html = `<style>a{background:url(data:image/png;base64,AAAA)}</style>`;
       const result = rewriteHtml(html, BASE);
-      expect(result).toContain(`url("data:image/png;base64,AAAA")`);
+      expect(result).toContain(`url(data:image/png;base64,AAAA)`);
       expect(result).not.toContain("/api/proxy/data");
     });
 
@@ -254,6 +255,213 @@ describe("rewriteHtml", () => {
       expect(result).toContain(proxied(nextSrc));
       expect(result).not.toMatch(/srcset="\/_next\/image/);
     });
+  });
+
+  describe("style 属性の url() → /api/proxy（#391）", () => {
+    // 仕様: docs/spec/features/proxy.md §CSS URL 書き換え（style 属性）
+    // 書き換え後の HTML を解析し直し、ブラウザが受け取る属性値で比べる。
+    const styleOf = (html: string, base = BASE) =>
+      parse(rewriteHtml(html, base)).querySelector("#t")?.getAttribute("style");
+
+    test.each([
+      ["絶対", "https://cdn.example.net/a.png"],
+      ["プロトコル相対", "//cdn.example.net/a.png"],
+      ["ルート相対", "/a.png"],
+    ])("%s URL を書き換える", (_, url) => {
+      expect(
+        styleOf(`<p id="t" style="color:red;background:url(${url}) 0 0">x</p>`)
+      ).toBe(`color:red;background:url("${asset(url)}") 0 0`);
+    });
+
+    test("実体参照の引用符・複数の url()・カスタムプロパティを書き換える", () => {
+      expect(
+        styleOf(
+          `<p id="t" style="--v:url(&quot;/v.png&quot;);background:url('/a.png'),url(/b.png)">x</p>`
+        )
+      ).toBe(
+        `--v:url("${asset("/v.png")}");background:url("${asset("/a.png")}"),url("${asset("/b.png")}")`
+      );
+    });
+
+    test("<base href> を解決の基点にする", () => {
+      expect(
+        styleOf(
+          `<base href="https://cdn.example.net/d/"><p id="t" style="background:url(a.png)">x</p>`
+        )
+      ).toBe(`background:url("${asset("https://cdn.example.net/d/a.png")}")`);
+    });
+
+    test("クエリの & を実体参照に化けさせない", () => {
+      const html = `<p id="t" style="background:url('/a?x=1&amp;copy')">x</p>`;
+      expect(rewriteHtml(html, BASE)).toContain("/a?x=1&amp;copy&quot;");
+      expect(styleOf(html)).toBe(`background:url("${asset("/a?x=1&copy")}")`);
+    });
+
+    test.each([
+      [`<object data="/o?a&amp;copy"></object>`, "object", "data"],
+      [`<input type="image" src="/o?a&amp;copy">`, "input", "src"],
+    ])("ほかの属性でも & を化けさせない: %s", (html, tag, name) => {
+      const el = parse(rewriteHtml(html, BASE)).querySelector(
+        `${tag}[${name}*="/o?"]`
+      );
+      expect(el?.rawAttrs).toContain("/o?a&amp;copy");
+    });
+
+    test("同じ要素のほかの属性を失わない", () => {
+      const result = rewriteHtml(
+        `<p @click="a" :class="{b:1}" hidden data-j='{"k":"v&amp;w"}' style="background:url(/a.png)">x</p>`,
+        BASE
+      );
+      const el = parse(result).querySelector("p[hidden]");
+      expect(result).toContain(`@click="a" :class="{b:1}" hidden`);
+      expect(el?.getAttribute("data-j")).toBe(`{"k":"v&w"}`);
+      expect(el?.getAttribute("style")).toContain(asset("/a.png"));
+    });
+
+    test.each([
+      `style="color:red"`,
+      `style='fill:url(#grad);filter:url("#f")'`,
+      `style="background:url(data:image/png;base64,AAAA)"`,
+      `style='background:url("data:image/svg+xml,<svg xmlns=%27x%27 fill=%27url(#g)%27/>")'`,
+      `style="background:url()"`,
+      `style="background:url('{{ item.url }}')"`,
+      `style="background:url({{x}})"`,
+      "style=\"background:url('${x}')\"",
+      `style="background:url('<%= x %>')"`,
+    ])("書き換える URL が無ければ元の記述のまま: %s", (attr) => {
+      expect(rewriteHtml(`<p ${attr}>x</p>`, BASE)).toContain(`<p ${attr}>x`);
+    });
+  });
+
+  describe("背景・画像ボタン・SVG 画像の属性 → /api/proxy（#391）", () => {
+    // 仕様: docs/spec/features/proxy.md §書き換えルール
+    test.each(["body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"])(
+      "<%s background> を書き換える",
+      (tag) => {
+        expect(
+          rewriteHtml(`<${tag} background="/b.png"></${tag}>`, BASE)
+        ).toContain(`background="${asset("/b.png")}"`);
+      }
+    );
+
+    test("背景の意味を持たない要素の background は触らない", () => {
+      const html = `<x-card background="/b.png"></x-card>`;
+      expect(rewriteHtml(html, BASE)).toContain(html);
+    });
+
+    test.each(["image", "IMAGE"])(
+      "<input type=%s src> を書き換える",
+      (type) => {
+        expect(
+          rewriteHtml(`<input type="${type}" src="/i.png">`, BASE)
+        ).toContain(`src="${asset("/i.png")}"`);
+      }
+    );
+
+    test("image 以外の <input src> は触らない", () => {
+      const html = `<input type="text" src="/i.png">`;
+      expect(rewriteHtml(html, BASE)).toContain(html);
+    });
+
+    test.each(["href", "xlink:href"])("SVG <image %s> を書き換える", (name) => {
+      expect(
+        rewriteHtml(`<svg><image ${name}="/s.png"></image></svg>`, BASE)
+      ).toContain(`<image ${name}="${asset("/s.png")}">`);
+    });
+
+    test("SVG <image> の data: URL は元の記述のまま", () => {
+      const html = `<image href="data:image/png;base64,AA AA"></image>`;
+      expect(rewriteHtml(`<svg>${html}</svg>`, BASE)).toContain(html);
+    });
+  });
+
+  describe("解決できない URL（#391）", () => {
+    // 1 つあるだけでページ全体が 502 になっていた。元の記述のまま残して続ける。
+    const bad = ["https://", "http://[CDN]/a.swf", "http://%%HOST%%/a.png"];
+    test.each(
+      bad.flatMap((url) => [
+        `<p style="background:url('${url}')">x</p>`,
+        `<object data="${url}"></object>`,
+        `<embed src="${url}">`,
+        `<input type="image" src="${url}">`,
+        `<table background="${url}"></table>`,
+        `<image href="${url}"></image>`,
+        `<style>a{background:url(${url})}</style>`,
+        `<img src="${url}">`,
+        `<a href="${url}">x</a>`,
+      ])
+    )("元の記述のまま残す: %s", (html) => {
+      expect(rewriteHtml(html, BASE)).toContain(html);
+    });
+  });
+
+  describe("画像を指す <object> / <embed> → /api/proxy（#391）", () => {
+    // 仕様: docs/spec/features/proxy.md §書き換えルール
+    const ISO = { protocol: "https:", domain: "proxy.example", port: "" };
+    const objectOf = (attrs: string, isolation: typeof ISO | null = null) =>
+      parse(rewriteHtml(`<object ${attrs}></object>`, BASE, isolation))
+        .querySelector("object")
+        ?.getAttribute("data");
+
+    test.each([
+      `data="/o.png"`,
+      `data="/o.JPG?v=1"`,
+      `data="/o.jfif"`,
+      `data="/o" type="image/png"`,
+      `data="/o" type="IMAGE/webp; x=y"`,
+    ])("画像は素材として中継する（分離モードでも）: %s", (attrs) => {
+      const url = /data="([^"]+)"/.exec(attrs)![1];
+      expect(objectOf(attrs)).toBe(asset(url));
+      expect(objectOf(attrs, ISO)).toBe(asset(url));
+    });
+
+    test.each([`data="/o.svg"`, `data="/o" type="image/svg+xml"`])(
+      "SVG は、分離モードではページとして中継する: %s",
+      (attrs) => {
+        const url = /data="([^"]+)"/.exec(attrs)![1];
+        expect(objectOf(attrs)).toBe(asset(url));
+        expect(objectOf(attrs, ISO)).toBe(nav(url));
+      }
+    );
+
+    test.each([
+      `data="/o.png" type="text/html"`,
+      `data="/o?f=a.png"`,
+      `data="/o.pdf"`,
+    ])("画像と分からないものはページとして中継する: %s", (attrs) => {
+      const url = /data="([^"]+)"/.exec(attrs)![1];
+      expect(objectOf(attrs)).toBe(nav(url));
+    });
+  });
+
+  describe("<object data> / <embed src> → /browse（#391）", () => {
+    // 仕様: docs/spec/features/proxy.md §書き換えルール
+    // 中身が HTML の場合も書き換えて返せるよう、<iframe> と同じ経路へ送る。
+    test("不正な <base href> は無視して、文書の URL を基点にする", () => {
+      const html = `<base href="https://"><img src="/a.png"><img src="https://cdn.example.net/b.png">`;
+      const result = rewriteHtml(html, BASE);
+      expect(result).toContain(asset("/a.png"));
+      expect(result).toContain(asset("https://cdn.example.net/b.png"));
+    });
+
+    test.each([
+      ["object", "data"],
+      ["embed", "src"],
+    ])("<%s %s> を書き換える", (tag, name) => {
+      for (const url of ["/o.html", "https://cdn.example.net/o.pdf"]) {
+        expect(
+          rewriteHtml(`<${tag} type="x/y" ${name}="${url}"></${tag}>`, BASE)
+        ).toContain(`${name}="${nav(url)}"`);
+      }
+    });
+
+    test.each(["#a", "javascript:void(0)", "data:text/plain,a b", ""])(
+      "http(s) の取得を伴わない値は触らない: %s",
+      (url) => {
+        const html = `<object data="${url}" type="x/y"></object>`;
+        expect(rewriteHtml(html, BASE)).toContain(html);
+      }
+    );
   });
 
   describe("<iframe src> → /browse（#135）", () => {
@@ -1084,6 +1292,66 @@ describe("rewriteCss", () => {
     const css = `body { background: url('https://cdn.example.com/bg.png'); }`;
     const result = rewriteCss(css, BASE);
     expect(result).toContain(asset("https://cdn.example.com/bg.png"));
+  });
+
+  test.each([
+    ["括弧の内側の空白", `url( "/a.png" )`, "/a.png"],
+    ["大文字", `URL(/a.png)`, "/a.png"],
+    ["引用符の中の空白・括弧・別の引用符", `url("/a (1)'.png")`, "/a (1)'.png"],
+    [
+      "16 進エスケープ",
+      `url('https\\3a //c.example/a.png?x\\3d 1')`,
+      "https://c.example/a.png?x=1",
+    ],
+    ["記号のエスケープ", `url(/a\\(1\\).png)`, "/a(1).png"],
+  ])("%s を含む url() も書き換える（#391）", (_, css, url) => {
+    expect(rewriteCss(css, BASE)).toBe(`url("${asset(url)}")`);
+  });
+
+  test.each([
+    `url(#grad)`,
+    `url("#grad")`,
+    `url("data:image/svg+xml,<svg xmlns='x' fill='url(#g)'/>")`,
+    `url()`,
+    `url("")`,
+  ])("外部の取得を伴わない url() は元の記述のまま: %s（#391）", (css) => {
+    expect(rewriteCss(css, BASE)).toBe(css);
+  });
+
+  test.each([
+    ["末尾", `url("/s?q=x\\\\")`, `/s?q=x\\\\`],
+    ["途中", `url('/s?q=\\\\62 c')`, `/s?q=\\\\62%20c`],
+    ["フラグメント", `url(/s#x\\\\)`, `/s#x\\\\`],
+  ])(
+    "エスケープ済みの \\ で文字列を閉じ損ねない（%s・#391）",
+    (_, css, out) => {
+      expect(rewriteCss(css, BASE)).toBe(
+        `url("/api/proxy/https/example.com${out}")`
+      );
+    }
+  );
+
+  test("CSS 本文では {{x}} などを含む URL も書き換える（#391）", () => {
+    const url = "https://cdn.example.net/a.png?${x}";
+    expect(rewriteCss(`url(${url})`, BASE)).toBe(`url("${asset(url)}")`);
+  });
+
+  test.each([``, `"`, `'`])(
+    "本文の上限に近い data: URL でも例外にならない（引用符: %s・#391）",
+    (quote) => {
+      const css = `url(${quote}data:,${"A".repeat(9_500_000)}${quote})`;
+      expect(rewriteCss(css, BASE) === css).toBe(true);
+    }
+  );
+
+  test("閉じない url( が大量にあっても固まらない（#391）", () => {
+    const started = Date.now();
+    for (const unit of [`url(`, `url("`, `url("\\`, `url( `, `url(\\3a `])
+      rewriteCss(unit.repeat(50_000), BASE);
+    rewriteCss(`url(${" ".repeat(100_000)}`, BASE);
+    rewriteCss(`url(${"\\aaaaaa".repeat(10)}(`, BASE);
+    rewriteCss(`url(${"\\aaaaaa ".repeat(50_000)}(`, BASE);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 
