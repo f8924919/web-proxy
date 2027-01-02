@@ -32,7 +32,7 @@ export function GET(req: NextRequest) {
   const guard = browseGuards(req, parsed);
   if (guard) return guard;
 
-  // 往路 Cookie は __pxy_sid セッション × ターゲット origin で jar から復元する（#151 Phase 1）。
+  // 往路 Cookie は、セッション × ターゲット origin で jar から復元する（#151 Phase 1）。
   const { session, jarCookie } = browseSession(req, parsed.origin);
 
   // allowlist 指定サイトはブラウザバック中継（browserFetch）へ昇格する（#69）。

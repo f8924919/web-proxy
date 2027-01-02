@@ -256,7 +256,6 @@ describe("isolateAssetHeaders", () => {
 
 describe("分離を弱める上流ヘッダー", () => {
   test.each([
-    "Clear-Site-Data",
     "Service-Worker-Allowed",
     "Timing-Allow-Origin",
     "Access-Control-Allow-Origin",

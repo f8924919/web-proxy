@@ -1,9 +1,9 @@
 import { randomUUID } from "crypto";
 import { isIP } from "net";
-import { parseCookieValue } from "./auth";
+import { parseCookieValues } from "./auth";
 
 // サーバー側 Cookie jar（#151 Phase 1）。中継先の Set-Cookie をクライアントへ返さず、
-// セッション（__pxy_sid）× ターゲット origin 別にサーバー側へ保持する。これにより中継
+// セッション × ターゲット origin 別にサーバー側へ保持する。これにより中継
 // Cookie が document.cookie に現れなくなり、サイト間アイソレーションの脅威 (a)（server-set
 // Cookie 分）を塞ぐ。rateLimit.ts 等と同じく単一プロセス前提・プロセス再起動でリセット・
 // 複数インスタンス間では共有されない。
@@ -12,9 +12,11 @@ import { parseCookieValue } from "./auth";
 // jar を引くためのセッション ID Cookie 名。廃止した旧スコープ接頭辞 "__pxy." とも
 // 認証 cookie "__pxy_auth"（auth.ts）とも非衝突。
 export const SESSION_COOKIE_NAME = "__pxy_sid";
-// 分離モード（isolation.ts）での名前。__Host- により、ほかのサブドメインの JS が Domain 付きの
-// Cookie で値を差し替える（セッション固定）ことをブラウザが拒む。
-export const ISOLATED_SESSION_COOKIE_NAME = "__Host-pxy_sid";
+// HTTPS での名前。中継したページの JS はこの origin に Cookie を書けるため、上の名前では、攻撃者が
+// 選んだ ID を植え付けて後から別の端末で使える（セッション固定）。__Host-Http- の付いた名前は、
+// HttpOnly でない書き込み（＝ JS から）をブラウザが拒む。__Host- だけでは、正規の Cookie を消した後に
+// JS から書けてしまう。未対応のブラウザ（WebKit）では __Host- として働く。
+export const SECURE_SESSION_COOKIE_NAME = "__Host-Http-pxy_sid";
 
 // セッションの最終アクセスからの生存期間。これを過ぎたセッションは GC で回収する。
 const SESSION_TTL_MS = 30 * 60 * 1000;
@@ -28,8 +30,8 @@ const GC_INTERVAL_MS = 60 * 1000;
 export interface SessionRef {
   id: string;
   isNew: boolean;
-  // 分離モードのセッション（サブドメインごとに別）。
-  isolated?: boolean;
+  // SECURE_SESSION_COOKIE_NAME で発行するか。
+  secure?: boolean;
 }
 
 // 不透明なセッション ID を生成する。
@@ -37,35 +39,35 @@ export function newSessionId(): string {
   return randomUUID();
 }
 
-// __pxy_sid Cookie の Set-Cookie 値を組み立てる純粋関数。buildAuthCookie に倣い
-// HttpOnly / SameSite=Lax を付け、Path は BASE_PATH（あれば）にスコープする。Secure は
-// TLS 終端構成（アプリは http で受ける）を壊さないため付けない。
+// セッション ID Cookie の Set-Cookie 値を組み立てる純粋関数。secure でなければ buildAuthCookie に
+// 倣い、Path を BASE_PATH（あれば）にスコープする。
 export function buildSessionCookie(
   sessionId: string,
   basePath: string,
-  isolated = false
+  secure = false
 ): string {
-  // __Host- は Secure と Path=/ を要し、Domain を許さない。
-  if (isolated) {
-    return `${ISOLATED_SESSION_COOKIE_NAME}=${sessionId}; Secure; HttpOnly; SameSite=Lax; Path=/`;
+  // __Host-Http- は Secure・HttpOnly・Path=/ を要し、Domain を許さない。
+  if (secure) {
+    return `${SECURE_SESSION_COOKIE_NAME}=${sessionId}; Secure; HttpOnly; SameSite=Lax; Path=/`;
   }
   const path = basePath || "/";
   return `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=${path}`;
 }
 
-// 受信 Cookie から __pxy_sid を読み、既存なら { id, isNew:false }、無ければ新規セッションを
-// { id, isNew:true } で返す。isNew のときだけ呼び出し側がレスポンスへ buildSessionCookie を
-// Set-Cookie する。
-export function resolveSession(
-  cookieHeader: string | null,
-  isolated = false
-): SessionRef {
-  const name = isolated ? ISOLATED_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
-  const existing = parseCookieValue(cookieHeader, name);
-  const ref = existing
-    ? { id: existing, isNew: false }
-    : { id: newSessionId(), isNew: true };
-  return isolated ? { ...ref, isolated } : ref;
+// 要求のセッションを決める。無ければ新しい ID を isNew で返し、呼び出し側が buildSessionCookie で
+// 発行する。アプリは TLS の終端の後ろで http を受けるため、HTTPS かどうかは Sec-Fetch-Site の有無で
+// 見分ける（ブラウザは HTTPS と localhost にだけ付け、JS からは付け外しできない）。
+// HTTPS では __pxy_sid を見ない。見ると、JS が書いた値を受け入れてしまう。
+// 同じ名前が複数届いたら、どれが植え付けられた値か分からないため、どれも使わない。
+export function resolveSession(headers: Headers): SessionRef {
+  const ids = (name: string) =>
+    parseCookieValues(headers.get("cookie"), name).filter(Boolean);
+  const secureIds = ids(SECURE_SESSION_COOKIE_NAME);
+  const secure = headers.has("sec-fetch-site") || secureIds.length > 0;
+  const found = secure ? secureIds : ids(SESSION_COOKIE_NAME);
+  return found.length === 1
+    ? { id: found[0], isNew: false, secure }
+    : { id: newSessionId(), isNew: true, secure };
 }
 
 export interface ParsedSetCookie {

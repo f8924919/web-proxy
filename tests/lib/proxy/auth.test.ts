@@ -5,7 +5,7 @@ import {
   AUTH_COOKIE_NAME,
   proxyAuthConfigFromEnv,
   tokensMatch,
-  parseCookieValue,
+  parseCookieValues,
   presentedTokens,
   buildAuthCookie,
   safeRedirectPath,
@@ -52,25 +52,26 @@ describe("tokensMatch（定数時間比較）", () => {
   });
 });
 
-describe("parseCookieValue", () => {
-  test("指定名の Cookie 値を取り出す", () => {
-    expect(parseCookieValue("a=1; __pxy_auth=tok; b=2", "__pxy_auth")).toBe(
-      "tok"
-    );
+describe("parseCookieValues", () => {
+  const values = (header: string | null) =>
+    parseCookieValues(header, "__pxy_auth");
+
+  test("指定名の Cookie 値を、並んだ順にすべて取り出す", () => {
+    expect(values("a=1; __pxy_auth=x; b=2; __pxy_auth=y")).toEqual(["x", "y"]);
   });
 
   test("前後の空白を無視する", () => {
-    expect(parseCookieValue("  __pxy_auth = tok ", "__pxy_auth")).toBe("tok");
+    expect(values("  __pxy_auth = tok ")).toEqual(["tok"]);
   });
 
-  test("該当なし・null は null", () => {
-    expect(parseCookieValue("a=1; b=2", "__pxy_auth")).toBeNull();
-    expect(parseCookieValue(null, "__pxy_auth")).toBeNull();
-    expect(parseCookieValue("", "__pxy_auth")).toBeNull();
+  test("該当なし・null は空", () => {
+    expect(values("a=1; x__pxy_auth=1; __PXY_AUTH=1")).toEqual([]);
+    expect(values(null)).toEqual([]);
+    expect(values("")).toEqual([]);
   });
 
   test("値に = を含んでも先頭の = で分割する", () => {
-    expect(parseCookieValue("__pxy_auth=a=b=c", "__pxy_auth")).toBe("a=b=c");
+    expect(values("__pxy_auth=a=b=c")).toEqual(["a=b=c"]);
   });
 });
 

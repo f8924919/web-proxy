@@ -505,9 +505,9 @@ egress IP が支配的なため、最小実装に留める（突破は保証し�
 `sanitizeHeaders` は `new Headers()` を返す純粋関数だが、**`issueSessionCookie` は引数の `Headers` を破壊的に変更する**（`append`）。したがって:
 
 - `issueSessionCookie` を適用するのは**候補側の新規 `Headers`（`sanitizeHeaders` の戻り値）のみ**。初回の `outHeaders` には触らない
-- **コミット時に候補ヘッダーへの `issueSessionCookie` 適用を忘れない**。忘れると `__pxy_sid` が発行されず、リクエストごとに新セッションが切られて jar が機能しなくなる（#151 Phase 1 の破壊）
+- **コミット時に候補ヘッダーへの `issueSessionCookie` 適用を忘れない**。忘れるとセッション ID の Cookie が発行されず、リクエストごとに新セッションが切られて jar が機能しなくなる（#151 Phase 1 の破壊）
 
-正常系・巻き戻し系のどちらでも `Set-Cookie: __pxy_sid` が**ちょうど 1 個**になることをテストで固定する。
+正常系・巻き戻し系のどちらでも セッション ID の `Set-Cookie` が**ちょうど 1 個**になることをテストで固定する。
 
 #### 昇格ブロックでの `BodyTooLargeError`・`SsrfBlockedError`（`fetchTarget` との違い）
 
@@ -841,7 +841,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 ### 制約（MVP）
 
 - **トップレベルのナビゲーションは対象外**。トップレベルのページ遷移・フォーム送信はサーバー側書き換えに委ねる。ただしサブフレーム（iframe）の navigate は `/browse` へリダイレクト横取りする（#162・上記）。
-- **`credentials: "same-origin"` で振り向け**。振り向け先は常に同一オリジンの `/api/proxy` であり、`__pxy_sid` セッション Cookie が `/api/proxy` まで届く。これにより `credentials: "include"` 相当の Cookie ベース・クロスオリジン XHR が、サーバー側 jar からの現ターゲット origin 分の復元（`cookieJar.cookieHeader`）に限定されたうえで成立する（#28。[機能仕様 §認証情報の転送 §セキュリティ上の制約](../spec/features/proxy.md#セキュリティ上の制約-1)）。ブラウザの `Cookie` 自体は上流へ転送しないため、プロキシ自身のインフラ認証 cookie（Cloudflare Access の `CF_Authorization` 等）も漏れない。元リクエストの `credentials` モードは区別せず一律 `same-origin` で振り向ける（既知の制約は同機能仕様を参照）。
+- **`credentials: "same-origin"` で振り向け**。振り向け先は常に同一オリジンの `/api/proxy` であり、セッション ID の Cookie が `/api/proxy` まで届く。これにより `credentials: "include"` 相当の Cookie ベース・クロスオリジン XHR が、サーバー側 jar からの現ターゲット origin 分の復元（`cookieJar.cookieHeader`）に限定されたうえで成立する（#28。[機能仕様 §認証情報の転送 §セキュリティ上の制約](../spec/features/proxy.md#セキュリティ上の制約-1)）。ブラウザの `Cookie` 自体は上流へ転送しないため、プロキシ自身のインフラ認証 cookie（Cloudflare Access の `CF_Authorization` 等）も漏れない。元リクエストの `credentials` モードは区別せず一律 `same-origin` で振り向ける（既知の制約は同機能仕様を参照）。
 - **ランタイム相対 module import はパス反映で解消（#100）**。アセットがパス反映形式（`/api/proxy/<scheme>/<host>/<path>`）で配信されるため、チャンク分割 SPA の相対 import はブラウザがモジュールのディレクトリ基準で正しく解決し、自前ルートとして素通しされルートが中継する（[機能仕様 §プロキシ URL スキーム](../spec/features/proxy.md#プロキシ-url-スキームパス反映)）。残る best-effort はクロスオリジン module からのルート絶対参照（referrer 不在のためページ target origin に振り向ける）。
 
 ---
@@ -862,7 +862,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 
 > 関連仕様: [プロキシ機能仕様 §認証情報の転送](../spec/features/proxy.md#認証情報の転送cookie--authorization) / [§サイト間 Cookie アイソレーション](../spec/features/proxy.md#サイト間-cookie-アイソレーション) / [§`Link` ヘッダーの書き換え](../spec/features/proxy.md#link-ヘッダーの書き換え181)
 
-レスポンスヘッダーをサニタイズする純粋関数。`BLOCKED_HEADERS`（`Content-Security-Policy` / `X-Frame-Options` / `Content-Encoding` / `Transfer-Encoding` / `Content-Length` / `Speculation-Rules`）に加えて **`Set-Cookie` を除去**し、中継 Cookie をブラウザへ返さない。`Set-Cookie` の保持は呼び出し側（`relayBrowse` / `relayAsset`）が `cookieJar.store(...)` で行うため、本関数は握り潰すだけ（#151 Phase 1）。`Set-Cookie` のスコープ化（旧 `sanitizeSetCookie` による名前接頭辞付与）は廃止した。
+レスポンスヘッダーをサニタイズする純粋関数。`BLOCKED_HEADERS`（`Content-Security-Policy` / `X-Frame-Options` / `Content-Encoding` / `Transfer-Encoding` / `Content-Length` / `Speculation-Rules` / `Clear-Site-Data`）に加えて **`Set-Cookie` を除去**し、中継 Cookie をブラウザへ返さない。`Set-Cookie` の保持は呼び出し側（`relayBrowse` / `relayAsset`）が `cookieJar.store(...)` で行うため、本関数は握り潰すだけ（#151 Phase 1）。`Set-Cookie` のスコープ化（旧 `sanitizeSetCookie` による名前接頭辞付与）は廃止した。
 
 **`Link` ヘッダー（#181）**: `targetUrl` が渡された場合は `rewriteLinkHeader(value, targetUrl)` で書き換えて維持し、渡されない・書き換え結果が空の場合は除去する（素の URL を残さない fail-closed）。
 
@@ -888,7 +888,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 
 > 関連仕様: [プロキシ機能仕様 §CORS プリフライト対応](../spec/features/proxy.md#cors-プリフライト対応)
 
-SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエストヘッダーを**拒否リスト方式**で広めに転送する純粋関数。hop-by-hop・インフラ系（`host` / `connection` / `content-length` / `transfer-encoding` / `keep-alive` / `te` / `upgrade` / `accept-encoding`）に加え、プロキシ自身の文脈を漏らす `origin` / `referer`、ブラウザの `cookie`（プロキシ自身の `__pxy_sid` / `__pxy_auth` を上流へ漏らさないため）を除外し（#27）、さらに経路情報を漏らす `x-forwarded-*` / `forwarded` などを除外する（Next.js／リバースプロキシが受信リクエストへ自動付与し、転送すると上流のホスト検証で 403 になる。#198）。`X-Proxy-Token` と、前段が付ける利用者の IP・身元も除外する（#388。一覧は仕様 §非 GET 中継のリクエストヘッダー転送）。`x-forwarded-` と `cf-` は種類が多いので接頭辞で除く。`PROXY_TRUSTED_IP_HEADER` の名前は `clientIpConfigFromEnv()` から取る。`Content-Type` / `Authorization` / `X-*` 等のカスタムヘッダーは残す。`X-CSRF-Token` などカスタムヘッダー依存の API を動かすため、許可リスト（`forwardableRequestHeaders`）より広く取る。転送する `Cookie` は呼び出し側が jar から復元した `jarCookie`（空なら付けない）。`Authorization` はサーバー側のスコープ機構が無いため、`authorizationAllowed(incoming, targetOrigin)`（中継元 `Referer` 由来オリジンと `targetOrigin` の完全一致判定）が真のときのみ転送する（#136）。
+SW が `/api/proxy` へ振り向けた**非 GET 中継**向けに、リクエストヘッダーを**拒否リスト方式**で広めに転送する純粋関数。hop-by-hop・インフラ系（`host` / `connection` / `content-length` / `transfer-encoding` / `keep-alive` / `te` / `upgrade` / `accept-encoding`）に加え、プロキシ自身の文脈を漏らす `origin` / `referer`、ブラウザの `cookie`（プロキシ自身のセッション ID や `__pxy_auth` を上流へ漏らさないため）を除外し（#27）、さらに経路情報を漏らす `x-forwarded-*` / `forwarded` などを除外する（Next.js／リバースプロキシが受信リクエストへ自動付与し、転送すると上流のホスト検証で 403 になる。#198）。`X-Proxy-Token` と、前段が付ける利用者の IP・身元も除外する（#388。一覧は仕様 §非 GET 中継のリクエストヘッダー転送）。`x-forwarded-` と `cf-` は種類が多いので接頭辞で除く。`PROXY_TRUSTED_IP_HEADER` の名前は `clientIpConfigFromEnv()` から取る。`Content-Type` / `Authorization` / `X-*` 等のカスタムヘッダーは残す。`X-CSRF-Token` などカスタムヘッダー依存の API を動かすため、許可リスト（`forwardableRequestHeaders`）より広く取る。転送する `Cookie` は呼び出し側が jar から復元した `jarCookie`（空なら付けない）。`Authorization` はサーバー側のスコープ機構が無いため、`authorizationAllowed(incoming, targetOrigin)`（中継元 `Referer` 由来オリジンと `targetOrigin` の完全一致判定）が真のときのみ転送する（#136）。
 
 ### `allowedCorsOrigin(origin, host)`
 
@@ -928,10 +928,12 @@ interface StoredCookie {
 
 ### セッション識別（純粋関数 + 生成）
 
-- **`SESSION_COOKIE_NAME = "__pxy_sid"`**: jar を引くためのセッション ID Cookie 名。`__pxy.`（廃止した旧スコープ接頭辞）・`__pxy_auth`（`auth.ts`）と非衝突。
+- **`SESSION_COOKIE_NAME = "__pxy_sid"`** / **`SECURE_SESSION_COOKIE_NAME = "__Host-Http-pxy_sid"`**: jar を引くためのセッション ID Cookie 名。後者は HTTPS と分離モードで使う。`__Host-` ではなく `__Host-Http-` にしたのは、`__Host-` の Cookie は JS からも `Secure; Path=/` で書けるため。実ブラウザで確かめたところ、Chromium と Firefox では、大量の Cookie で正規のものを追い出すと、`__Host-` は JS から差し替えられ、`__Host-Http-` は拒まれた。
 - **`newSessionId(): string`**: `crypto.randomUUID()` で不透明なセッション ID を生成する。
-- **`buildSessionCookie(sessionId, basePath, isolated?): string`**: 分離モードでは `__Host-pxy_sid`（[§isolation.ts](#srclibproxyisolationtsサブドメインによる-origin-分離156)）。それ以外は `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">` を組み立てる純粋関数（`buildAuthCookie` に倣い `Secure` は付けない＝TLS 終端構成）。
-- **`resolveSession(cookieHeader): { id, isNew }`**: 受信 `Cookie` から `__pxy_sid` を読む（`auth.ts` の `parseCookieValue` を再利用）。あれば `{ id, isNew: false }`、無ければ新規 `{ id: newSessionId(), isNew: true }`。`isNew` の場合のみ呼び出し側がレスポンスへ `buildSessionCookie` を `Set-Cookie` する。
+- **`buildSessionCookie(sessionId, basePath, secure?): string`**: `secure` なら `__Host-Http-pxy_sid=<id>; Secure; HttpOnly; SameSite=Lax; Path=/`（接頭辞の条件で、`BASE_PATH` によらず `Path=/`）。それ以外は `__pxy_sid=<id>; HttpOnly; SameSite=Lax; Path=<basePath || "/">`。
+- **`resolveSession(headers): { id, isNew, secure }`**: `Sec-Fetch-Site` があるか、HTTPS 用の Cookie が届いていれば `secure` とし、HTTPS 用の名前だけを読む。値がちょうど 1 つなら既存のセッション、無いか複数なら新規。`isNew` の場合のみ呼び出し側がレスポンスへ `buildSessionCookie` を `Set-Cookie` する。
+  - **HTTPS の判定に `X-Forwarded-Proto` を使わない**: 前段が上書きしない構成では、中継したページの JS が `fetch` で偽装でき、HTTP 用の名前へ落とされる。
+  - **「サーバーが発行した ID か」は検査しない**: 攻撃者も自分で発行を受けられるため、植え付けを防げない（発行された ID を植えても成立することを確認した）。
 - **`parseSetCookie(setCookie, now): ParsedSetCookie | null`**: 1 行の `Set-Cookie` を解析する純粋関数。`Max-Age`（相対）/ `Expires`（絶対）から `expiresAt` を算出し、`Max-Age<=0` や過去 `Expires` は `deleted` とする。`name=value` 形でなければ `null`。
 
 ### `CookieJar`（シングルトン `cookieJar`）
@@ -945,9 +947,9 @@ interface StoredCookie {
 
 ### 呼び出し経路
 
-- 往路: `relayAsset` / `browse` 系 route が `resolveSession(req)` → `cookieJar.cookieHeader(id, targetOrigin)` で `jarCookie` を得て、`forwardableRequestHeaders` / `relayRequestHeaders` の第 3 引数へ渡す。
+- 往路: `relayAsset` / `browse` 系 route が `resolveSession(req.headers)` → `cookieJar.cookieHeader(id, targetOrigin)` で `jarCookie` を得て、`forwardableRequestHeaders` / `relayRequestHeaders` の第 3 引数へ渡す。
 - 往路（ブラウザティア）: `relayBrowse` の `fetchViaBrowser` が、`browserFetch` を呼ぶ直前に `cookieJar.cookies(id, targetOrigin)` を読んで渡す。自動昇格では、直前の中継ティアの応答で得た Cookie も含まれる。
-- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, finalUrl, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH))` を付ける。
+- 復路: `relayBrowse` / `relayAsset` が上流レスポンス取得後に `cookieJar.store(id, finalUrl, res.headers.getSetCookie())` で格納し、`isNew` セッションなら `outHeaders.append("Set-Cookie", buildSessionCookie(id, BASE_PATH, secure))` を付ける。
 
 ---
 
@@ -1077,7 +1079,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 - **`isolationConfigFromEnv(env?)`**: 無効なら `null`、使えない値なら `IsolationConfigError`。ルートの入口（`browseGuards` / `browseRedirect` / `relayAsset`）で受けて `500` にする。
 - **`isolationLabel(origin)`** / **`labelFromHost(host, config)`** / **`isolatedBrowseUrl(config, url, basePath)`** / **`homeUrl`** / **`isHomeHost`** / **`isIsolationHostname`**: 割り当てと、ホストの判定。
 - **`cookieAccess(method, headers): { send, store }`**: jar をどこまで使ってよいか。`browseSession`（`browseRelay.ts`）と `relayAsset` が使う。`store` が偽なら、ブラウズ中継では `session` を渡さない。ブラウザティアは jar を直接読むため、`jarCookie` を空にするだけでは Cookie が渡る。
-- **`isolatePageHeaders`** / **`isolateAssetHeaders`**: `sanitizeHeaders` の後に適用する。
+- **`isolatePageHeaders`** / **`isolateAssetHeaders`**: `sanitizeHeaders` の後に適用する。両モードで除くヘッダー（`Clear-Site-Data` など）は `sanitizeHeaders` に任せ、ここでは扱わない。
 
 `document.cookie` の `Domain` を除くシムは `rewrite.ts`（`stripCookieDomain` / `COOKIE_DOMAIN_SHIM_HTML`）にあり、`rewriteHtml` に分離モードの設定を渡したときだけ注入する。
 
@@ -1099,7 +1101,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 ### トークン検証（純粋関数）
 
 - **`tokensMatch(presented: string | null, expected: string): boolean`**: タイミング攻撃を避ける**定数時間比較**。長さが違っても早期 return せず全長を走査する。`presented` が `null` なら `false`。
-- **`parseCookieValue(cookieHeader: string | null, name: string): string | null`**: `Cookie` ヘッダー値から指定名の Cookie を取り出す純粋関数。
+- **`parseCookieValues(cookieHeader: string | null, name: string): string[]`**: `Cookie` ヘッダー値から、指定名の値を並んだ順にすべて取り出す純粋関数。
 - **`presentedTokens(headerValue: string | null, cookieHeader: string | null): string[]`**: 提示トークンの候補を返す。`X-Proxy-Token` ヘッダーがあればそれだけ、無ければ `__pxy_auth` Cookie の値すべて。`Domain` や `Path` の違う同名の Cookie は並んで届くため、先頭だけを見ると、分離モードの切り替え前に発行したものなどが先に来たとき、解錠しても通らなくなる（#156）。
 
 ### 解錠 UI・Cookie・リダイレクト（純粋関数）

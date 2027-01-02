@@ -41,17 +41,9 @@ export function tokensMatch(
   return diff === 0;
 }
 
-// Cookie ヘッダー値から指定名の Cookie 値を取り出す純粋関数。前後空白を無視し、
-// 値に "=" を含む場合は先頭の "=" で分割する。該当なし・null は null。
-export function parseCookieValue(
-  cookieHeader: string | null,
-  name: string
-): string | null {
-  return parseCookieValues(cookieHeader, name)[0] ?? null;
-}
-
-// 同名の Cookie の値をすべて返す。Domain や Path が違えば、同じ名前でも別の Cookie として届く。
-function parseCookieValues(
+// Cookie ヘッダー値から、指定した名前の値をすべて取り出す純粋関数。Domain や Path が違えば、同じ
+// 名前でも別の Cookie として届く。前後の空白を無視し、値の中の "=" は残す。
+export function parseCookieValues(
   cookieHeader: string | null,
   name: string
 ): string[] {

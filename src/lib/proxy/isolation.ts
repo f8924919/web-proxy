@@ -169,12 +169,11 @@ export function cookieAccess(method: string, headers: Headers): CookieAccess {
 }
 
 // 上流の応答ヘッダーのうち、分離を弱めるもの。
-//  - clear-site-data: "cookies" は登録ドメイン全体に効き、ほかのサイトの Cookie も消せる
 //  - service-worker-allowed: 中継した第三者の JS を、scope "/" の Service Worker にできる
 //  - access-control-* / timing-allow-origin: ほかのサブドメインへ読み取りを許す
 //  - *cdn-cache-control / surrogate-control: 下で付ける private を CDN に対して打ち消す
 const WEAKENING_HEADER =
-  /^(clear-site-data|service-worker-allowed|timing-allow-origin|access-control-.*|.*cdn-cache-control|surrogate-control)$/;
+  /^(service-worker-allowed|timing-allow-origin|access-control-.*|.*cdn-cache-control|surrogate-control)$/;
 
 // 分離モードの中継応答に共通のヘッダー処理（headers を書き換える）。
 function isolateHeaders(headers: Headers): void {
