@@ -19,10 +19,21 @@ function resolveHttp(href: string, base: string): string | null {
   if (isTooLong(href)) return INVALID_URL;
   if (hostCost(hostPart(withoutTabs(href))) > MAX_HOST_COST)
     throw new RewriteCostError();
-  const url = URL.canParse(href, base) ? new URL(href, base) : null;
+  const url = parseUrl(href, base);
   if (!url || !/^https?:$/.test(url.protocol)) return null;
   // 解決すると、基点の分と、% での符号化の分だけ長くなる。
   return sentLength(url.href) > MAX_URL_CHARS ? INVALID_URL : url.href;
+}
+
+// 解析できなければ null。URL.canParse は使わない（Node の版によって、正しい URL にも false を返す）。
+// 例外は、不正な URL が多いページと CSS で遅くなるので、URL.parse の無い古い Node だけで使う。
+function parseUrl(href: string, base: string): URL | null {
+  if (typeof URL.parse === "function") return URL.parse(href, base);
+  try {
+    return new URL(href, base);
+  } catch {
+    return null;
+  }
 }
 
 // タブと改行は、URL の解析で無視される。

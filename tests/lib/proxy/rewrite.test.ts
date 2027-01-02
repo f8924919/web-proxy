@@ -395,6 +395,36 @@ describe("rewriteHtml", () => {
     });
   });
 
+  describe("URL の解析", () => {
+    const css = `a{b:url(\\68 ttps://m\u00fcnchen.example/a.png)}`;
+    const expected = `a{b:url("/api/proxy/https/xn--mnchen-3ya.example/a.png")}`;
+    afterEach(() => jest.restoreAllMocks());
+
+    test("何度繰り返しても、結果が変わらない", () => {
+      const results = new Set<string>();
+      for (let i = 0; i < 20_000; i++) results.add(rewriteCss(css, BASE));
+      expect([...results]).toEqual([expected]);
+    });
+
+    test("URL.canParse の結果に頼らない", () => {
+      jest.spyOn(URL, "canParse").mockReturnValue(false);
+      expect(rewriteCss(css, BASE)).toBe(expected);
+    });
+
+    test("URL.parse の無い Node でも、解決できない URL だけを残す", () => {
+      jest.spyOn(URL, "canParse").mockReturnValue(false);
+      const parse = URL.parse;
+      Object.assign(URL, { parse: undefined });
+      try {
+        expect(rewriteCss(`${css}url(https://[x]/)`, BASE)).toBe(
+          `${expected}url(https://[x]/)`
+        );
+      } finally {
+        Object.assign(URL, { parse });
+      }
+    });
+  });
+
   describe("画像を指す <object> / <embed> → /api/proxy（#391）", () => {
     // 仕様: docs/spec/features/proxy.md §書き換えルール
     const ISO = { protocol: "https:", domain: "proxy.example", port: "" };
