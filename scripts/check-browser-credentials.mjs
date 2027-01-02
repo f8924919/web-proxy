@@ -13,13 +13,12 @@ import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
-import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 
 const SELF = fileURLToPath(import.meta.url);
+const HOOKS = new URL("./ts-hooks.mjs", import.meta.url).href;
 const TARGET_IP = "93.184.216.34";
 const THIRD_IP = "93.184.216.35";
 const T = "https://target.test";
@@ -108,14 +107,20 @@ function runIsolated(mode, dir) {
       (a) => `ip addr add ${a}/32 dev lo`
     ),
     'mount --bind "$1/hosts" /etc/hosts',
-    'exec "$2" --no-warnings "$3"',
+    'exec "$2" --no-warnings --import "$3" "$4"',
   ].join("\n");
   return new Promise((resolve, reject) => {
     const proc = spawn(
       "unshare",
-      ["-rnm", "bash", "-c", setup, "_", dir, process.execPath, SELF],
+      ["-rnm", "bash", "-c", setup, "_", dir, process.execPath, HOOKS, SELF],
       {
-        env: { ...process.env, CRED_CHECK_MODE: mode, CRED_CHECK_DIR: dir },
+        env: {
+          ...process.env,
+          CRED_CHECK_MODE: mode,
+          CRED_CHECK_DIR: dir,
+          // 別スレッドの起動時に TypeScript を変換するので、既定の上限では足りない。
+          PROXY_REWRITE_TIMEOUT_MS: "30000",
+        },
         stdio: ["ignore", "pipe", "inherit"],
         timeout: 100_000,
       }
@@ -137,34 +142,6 @@ async function child(mode) {
   const cdp = mode.startsWith("cdp");
   const requests = await startServers(dir);
 
-  // Next.js のビルドを通さずに読み込む（@/ と、拡張子の無い import を解決する）。
-  const SRC = new URL("../src/", import.meta.url).href;
-  registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === "next/server") return next("next/server.js", context);
-      const target = specifier.replace(/^@\//, SRC);
-      try {
-        return next(target, context);
-      } catch (err) {
-        if (/^(\.|file:)/.test(target)) return next(`${target}.ts`, context);
-        throw err;
-      }
-    },
-    // Node の型の取り除きは、一部の構文（コンストラクター引数での宣言）に対応していない。
-    load(url, context, next) {
-      if (!url.startsWith(SRC)) return next(url, context);
-      const { outputText } = ts.transpileModule(
-        fs.readFileSync(fileURLToPath(url), "utf8"),
-        {
-          compilerOptions: {
-            target: ts.ScriptTarget.ESNext,
-            module: ts.ModuleKind.ESNext,
-          },
-        }
-      );
-      return { format: "module", source: outputText, shortCircuit: true };
-    },
-  });
   const { chromium } = await import("playwright");
   const flags = ["--ignore-certificate-errors", "--disable-popup-blocking"];
   const patch = (browser) => {
