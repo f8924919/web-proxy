@@ -158,7 +158,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
    null（Retry-After が上限超）なら 429 を即透過。値が返れば res.body を cancel し sleep 後に
    再 proxyFetch（[機能仕様 §アセット中継の上流 429 リトライ](../spec/features/proxy.md#アセット中継の上流-429-リトライretry-after-尊重166)）
 5. Content-Type が text/css → readTextWithLimit(res, maxBufferBytesFromEnv()) で
-   上限内に読み（超過は BodyTooLargeError → 413）、rewriteCss(css, finalUrl)
+   上限内に読み（超過は BodyTooLargeError → 413）、rewriteCssFile(css, finalUrl)
    （baseUrl は追従後の最終 URL。#42。サイズ上限は #134）。
    text/css 以外は res.body をストリーム透過（上限対象外）
 6. headers.sanitize(responseHeaders)
@@ -658,7 +658,7 @@ interface RbiBackend {
 
 `url(...)` の正規表現（`CSS_URL`）は、中継先の CSS という信頼できない入力に当てる。同じ文字列を複数の選択肢で読める形にすると、閉じない `url(` に 16 進エスケープを並べるだけで処理時間が指数的に増え、サーバーが止まる。1 文字ずつの選択の繰り返しも、数 MB の `data:` URL でスタックがあふれる。変えるときは `rewrite.test.ts` の「固まらない」の試験に、その書き方を足す。
 
-`rewriteCss` は fetch した `text/css`（`relayAsset`）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
+`rewriteCss` は fetch した `text/css`（`relayAsset`。増える文字数の上限を付けた `rewriteCssFile` から呼ぶ）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
 
 ### アドレスバー注入
 

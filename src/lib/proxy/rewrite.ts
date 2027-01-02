@@ -15,10 +15,12 @@ function resolveHttp(href: string, base: string): string | null {
 
 // 1 ページの書き換えで増えてよい文字数。URL は中継先が決めるので、長さの合計に上限を設ける。
 const MAX_GROWTH_CHARS = 16 * 1024 * 1024;
+// CSS ファイルは応答を返すスレッドで書き換えるので、小さくする。
+const MAX_CSS_GROWTH_CHARS = 1024 * 1024;
 
 export class RewriteGrowthError extends Error {
   constructor() {
-    super("rewritten HTML grew too much");
+    super("rewritten output grew too much");
     this.name = "RewriteGrowthError";
   }
 }
@@ -30,9 +32,18 @@ export class RewriteMemoryError extends Error {
   }
 }
 
-// rewriteHtml の実行中だけ有限にする。つなげた後で数えると、つなげる時点の 1 回の大きな確保で
+// withGrowthLimit の実行中だけ有限にする。つなげた後で数えると、つなげる時点の 1 回の大きな確保で
 // メモリが尽きるため、URL を作るたびに減らす。
 let growthLeft = Infinity;
+
+function withGrowthLimit(max: number, rewrite: () => string): string {
+  growthLeft = max;
+  try {
+    return rewrite();
+  } finally {
+    growthLeft = Infinity;
+  }
+}
 
 function spendGrowth(before: string, after: string): string {
   growthLeft -= after.length - before.length;
@@ -535,14 +546,11 @@ export function rewriteHtml(
   baseUrl: string,
   isolation: IsolationConfig | null = null
 ): string {
-  growthLeft = MAX_GROWTH_CHARS;
-  try {
+  return withGrowthLimit(MAX_GROWTH_CHARS, () => {
     // 解析した結果を手放してから、スクリプトを挟む（rewriteElements の中で続けない）。
     const rewritten = rewriteElements(html, baseUrl, isolation);
     return injectHelpers(rewritten, baseUrl, isolation);
-  } finally {
-    growthLeft = Infinity;
-  }
+  });
 }
 
 // 閉じタグの無い要素（<br> など）の綴りのうち、文書に現れるもの。パーサーは、すべて小文字か
@@ -822,6 +830,11 @@ function unescapeCss(value: string): string {
         : "\ufffd";
     }
   );
+}
+
+// 中継する CSS ファイルの書き換え。増えすぎたら RewriteGrowthError を投げる。
+export function rewriteCssFile(css: string, baseUrl: string): string {
+  return withGrowthLimit(MAX_CSS_GROWTH_CHARS, () => rewriteCss(css, baseUrl));
 }
 
 // skip に当たる url() は元の記述のまま残す（HTML の属性に書かれた JS のひな形など）。

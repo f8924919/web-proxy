@@ -152,6 +152,48 @@ describe("relayAsset のステータス写像（② 本文展開の catch）", (
   });
 });
 
+// 仕様: docs/spec/features/proxy.md §CSS URL 書き換え
+describe("CSS の書き換えで増える大きさの上限", () => {
+  // 基点の URL が 1,000 文字を超えるので、1 つの参照で 1,000 文字以上増える。
+  const finalUrl = `https://example.com/${"p".repeat(1000)}/a.css`;
+  const relay = async (css: string) => {
+    mockProxyFetch.mockResolvedValueOnce({
+      response: new Response(css, { headers: { "content-type": "text/css" } }),
+      finalUrl,
+    });
+    const res = await relayAsset(makeRequest(), TARGET);
+    return { status: res.status, body: await res.text() };
+  };
+
+  test.each([
+    ["url()", "url(a)"],
+    ["@import", '@import "a";'],
+  ])("1Mi 文字を超えて増える%sは、本文を返さず 502", async (_label, unit) => {
+    expect(await relay(unit.repeat(1100))).toEqual({
+      status: 502,
+      body: "Bad Gateway",
+    });
+  });
+
+  test("上限は 1 つの CSS ごとに数え、超えた後の中継に影響しない", async () => {
+    await relay("url(a)".repeat(1100));
+    for (let i = 0; i < 3; i++) {
+      const { status, body } = await relay("url(a)".repeat(900));
+      expect(status).toBe(200);
+      expect(body.match(/\/api\/proxy\/https\/example\.com/g)).toHaveLength(
+        900
+      );
+    }
+  });
+
+  test("元から長い URL は、増えた分だけを数える", async () => {
+    const css = `url(${finalUrl})`.repeat(1100);
+    const { status, body } = await relay(css);
+    expect(status).toBe(200);
+    expect(body.length).toBeGreaterThan(css.length);
+  });
+});
+
 // 仕様: docs/spec/features/proxy.md §非 GET 中継のリクエストヘッダー転送
 test.each(["GET", "POST", "PUT", "PATCH", "DELETE"])(
   "%s の中継で、トークンと利用者の IP を proxyFetch に渡さない（#388）",
