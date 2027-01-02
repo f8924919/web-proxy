@@ -1595,3 +1595,73 @@ describe("fetchInputUrl（#124）", () => {
     expect(fetchInputUrl({})).toBeNull();
   });
 });
+
+// 仕様: docs/spec/features/proxy.md §HTML の処理時間とメモリの上限
+describe("rewriteHtml の、崩れた HTML の扱い", () => {
+  test("閉じない <body> を残し、アドレスバーとスクリプトを入れる", () => {
+    const out = rewriteHtml(
+      "<html><head><title>t</title><body class=c><p>本文<div>続き",
+      BASE
+    );
+    expect(out).toMatch(
+      /<head><script>[\s\S]*<body class=c><div id="proxy-addressbar"/
+    );
+    expect(out).toContain("本文");
+    expect(out).toContain("続き");
+  });
+
+  test("閉じないタグの中の URL も書き換える", () => {
+    expect(rewriteHtml('<body><div><a href="/x">l', BASE)).toContain(
+      'href="/browse/https/example.com/x"'
+    );
+  });
+
+  test.each([
+    "<html><head><Meta name=a><title>t</title></head><body>本文</body></html>",
+    "<html><body><p>a</p><Br><p>本文</p></body></html>",
+    "<html><body><form><Input name=q>本文</form></body></html>",
+  ])("大文字と小文字の混ざった空要素の後ろを残す: %s", (html) => {
+    const out = rewriteHtml(html, BASE);
+    expect(out).toContain("本文");
+    expect(out).toContain('id="proxy-addressbar"');
+    // 綴りのほかは、小文字で書いたページと同じになる。
+    const lower = (s: string) => s.replace(/<(meta|br|input)/gi, "<_");
+    const same = html.replace(/<(Meta|Br|Input)/, (m) => m.toLowerCase());
+    expect(lower(out)).toBe(lower(rewriteHtml(same, BASE)));
+  });
+
+  test.each(["<body", "<head", "<html"])(
+    "> の無い %s では、タグとして扱わない",
+    (tag) => {
+      const out = rewriteHtml(`text${tag}`, BASE);
+      expect(out.startsWith("<script>")).toBe(true);
+      expect(out).not.toContain('id="proxy-addressbar"');
+    }
+  );
+
+  test("取り除く要素が複数あっても、ほかの要素の順序を保つ", () => {
+    const csp = '<meta http-equiv="Content-Security-Policy" content="x">';
+    const hint = '<link rel="preconnect" href="https://c.example">';
+    const out = rewriteHtml(
+      `${csp}<i>0</i>${hint}<div>${csp}<i>1</i>${hint}${csp}<i>2</i></div>${hint}<i>3</i>`,
+      BASE
+    );
+    expect(out).toContain("<i>0</i><div><i>1</i><i>2</i></div><i>3</i>");
+    expect(out).not.toMatch(/Content-Security-Policy|preconnect" href/i);
+  });
+
+  // 大きさを 2 倍にしたときの時間が 4 倍になる処理が戻ると、どれも数秒以上かかる。
+  test.each([
+    ["閉じないタグ", "<b>x", 16_000],
+    ["閉じないタグ（同じ種類が続く）", "<div>", 20_000],
+    ["開始タグの断片 body", "<body", 200_000],
+    ["開始タグの断片 head", "<head", 200_000],
+    ["開始タグの断片 html", "<html", 200_000],
+    ["取り除く meta", "<meta http-equiv=content-security-policy>", 40_000],
+    ["取り除く link", "<link rel=preconnect href=x>", 40_000],
+  ])("%s が大量にあっても固まらない", (_label, unit, count) => {
+    const started = Date.now();
+    rewriteHtml(unit.repeat(count), BASE);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});

@@ -29,6 +29,11 @@ jest.mock("@/lib/proxy/browserFetch", () => ({
 }));
 
 import { relayBrowse } from "@/lib/proxy/browseRelay";
+import {
+  RewriteBusyError,
+  RewriteLimitError,
+  RewritePool,
+} from "@/lib/proxy/rewritePool";
 import { cookieJar } from "@/lib/proxy/cookieJar";
 import { proxyFetch } from "@/lib/proxy/fetch";
 import { browserFetch } from "@/lib/proxy/browserFetch";
@@ -513,5 +518,75 @@ describe("ブラウザティアと jar の間の Cookie の受け渡し", () => 
       if (saved === undefined) delete process.env.PROXY_BROWSER_AUTO_PROMOTE;
       else process.env.PROXY_BROWSER_AUTO_PROMOTE = saved;
     }
+  });
+});
+
+// 仕様: docs/spec/features/proxy.md §HTML の処理時間とメモリの上限
+describe("HTML の処理を打ち切ったときの応答", () => {
+  const page = () => ({
+    response: new Response(
+      '<html><body><img src="/secret.png"></body></html>',
+      {
+        headers: { "content-type": "text/html" },
+      }
+    ),
+    finalUrl: TARGET.href,
+  });
+  let runSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    runSpy = jest.spyOn(RewritePool.prototype, "run");
+  });
+
+  afterEach(() => {
+    runSpy.mockRestore();
+    delete process.env.PROXY_BROWSER_AUTO_PROMOTE;
+  });
+
+  test.each([
+    ["時間の上限", () => new RewriteLimitError("time"), 502, "上限を超えた"],
+    [
+      "メモリの上限",
+      () => new RewriteLimitError("memory"),
+      502,
+      "上限を超えた",
+    ],
+    ["混雑", () => new RewriteBusyError("queue"), 503, "集中しています"],
+    ["スレッドの異常", () => new Error("crash"), 502, "読み込みに失敗"],
+  ])(
+    "%s では、中継先の HTML を返さず、エラー画面にする",
+    async (_label, makeError, status, message) => {
+      mockProxyFetch.mockResolvedValueOnce(page());
+      runSpy.mockRejectedValueOnce(makeError());
+      const res = await relayBrowse(TARGET, undefined, false, false, nextIp());
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      const body = await res.text();
+      expect(body).toContain(message);
+      expect(body).not.toContain("secret.png");
+    }
+  );
+
+  test("昇格の判定も別スレッドで行い、打ち切ったらエラー画面にする", async () => {
+    process.env.PROXY_BROWSER_AUTO_PROMOTE = "true";
+    const ip = nextIp();
+    mockProxyFetch.mockResolvedValueOnce(page());
+    runSpy.mockRejectedValueOnce(new RewriteLimitError("time"));
+    const res = await relayBrowse(TARGET, undefined, false, true, ip);
+    expect(res.status).toBe(502);
+    expect(runSpy.mock.calls).toEqual([
+      [expect.objectContaining({ kind: "promote", status: 200 }), ip],
+    ]);
+    expect(mockBrowserFetch).not.toHaveBeenCalled();
+  });
+
+  test("書き換えに、要求元の IP を渡す", async () => {
+    const ip = nextIp();
+    mockProxyFetch.mockResolvedValueOnce(page());
+    const res = await relayBrowse(TARGET, undefined, false, false, ip);
+    expect(res.status).toBe(200);
+    expect(runSpy.mock.calls).toEqual([
+      [expect.objectContaining({ kind: "rewrite" }), ip],
+    ]);
   });
 });

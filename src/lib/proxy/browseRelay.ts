@@ -11,10 +11,14 @@ import {
 import { browserFetch, cookieBelongsToHost } from "@/lib/proxy/browserFetch";
 import {
   autoPromoteEnabledFromEnv,
-  shouldPromoteToBrowser,
   promotionGuard,
 } from "@/lib/proxy/promotion";
-import { rewriteHtml } from "@/lib/proxy/rewrite";
+import {
+  rewriteHtmlInWorker,
+  shouldPromoteInWorker,
+  RewriteBusyError,
+  RewriteLimitError,
+} from "@/lib/proxy/rewritePool";
 import { sanitizeHeaders, htmlUiHeaders } from "@/lib/proxy/headers";
 import {
   cookieJar,
@@ -43,7 +47,7 @@ import {
   ConcurrencyLimitExceededError,
 } from "@/lib/proxy/concurrency";
 import { navigationLoopGuard, loopGuidanceHtml } from "@/lib/proxy/loopGuard";
-import { getClientIp } from "@/lib/proxy/clientIp";
+import { getClientIp, UNKNOWN_CLIENT_IP } from "@/lib/proxy/clientIp";
 import { safeRedirectPath, unlockHtml } from "@/lib/proxy/auth";
 import { authorizeRelay } from "@/lib/proxy/authGuard";
 import { logError } from "@/lib/logger";
@@ -180,6 +184,13 @@ export function htmlResponse(message: string, status: number): Response {
     status,
     headers: htmlUiHeaders(),
   });
+}
+
+function busyResponse(): Response {
+  return htmlResponse(
+    "現在アクセスが集中しています。時間をおいて再度お試しください。",
+    503
+  );
 }
 
 // ナビゲーションループ検出時の静的案内ページ（自動遷移を含まない）。
@@ -343,7 +354,7 @@ export async function relayBrowse(
   fetchOptions?: Parameters<typeof proxyFetch>[1],
   useBrowser = false,
   allowAutoPromote = false,
-  ip = "unknown",
+  ip = UNKNOWN_CLIENT_IP,
   session?: SessionRef
 ): Promise<Response> {
   // 同時接続数の制限（#133）。スロットを確保し、レスポンス構築後に finally で解放する
@@ -354,10 +365,7 @@ export async function relayBrowse(
   } catch (err) {
     if (err instanceof ConcurrencyLimitExceededError) {
       return err.scope === "global"
-        ? htmlResponse(
-            "現在アクセスが集中しています。時間をおいて再度お試しください。",
-            503
-          )
+        ? busyResponse()
         : htmlResponse(
             "リクエストが多すぎます。時間をおいて再度お試しください。",
             429
@@ -441,7 +449,7 @@ export async function relayBrowse(
         allowAutoPromote &&
         !useBrowser &&
         autoPromoteEnabledFromEnv() &&
-        shouldPromoteToBrowser(html, res.status, contentType) &&
+        (await shouldPromoteInWorker(html, res.status, contentType, ip)) &&
         promotionGuard.tryPromote(parsed)
       ) {
         const promoted = await promoteToBrowser(
@@ -461,7 +469,12 @@ export async function relayBrowse(
       }
 
       // baseUrl はリダイレクト追従後の最終 URL を用いる（#42）。
-      const rewritten = rewriteHtml(html, finalUrl, isolationConfigFromEnv());
+      const rewritten = await rewriteHtmlInWorker(
+        html,
+        finalUrl,
+        isolationConfigFromEnv(),
+        ip
+      );
       outHeaders.set("Content-Type", "text/html; charset=utf-8");
       return new Response(rewritten, {
         status: res.status,
@@ -471,6 +484,15 @@ export async function relayBrowse(
       // 本文が上限超過なら 413（メモリ枯渇 DoS 対策。#134）。
       if (err instanceof BodyTooLargeError) {
         return htmlResponse("ページのサイズが大きすぎます。", 413);
+      }
+      if (err instanceof RewriteBusyError) return busyResponse();
+      // 書き換えていない HTML は返さない（利用者のブラウザが中継先へ直接つながる）。
+      if (err instanceof RewriteLimitError) {
+        logError("[proxy/browse-render]", err);
+        return htmlResponse(
+          "ページの処理に必要な時間かメモリが上限を超えたため、表示できません。",
+          502
+        );
       }
       // ボディ読取り・変換・Response 構築中の予期しない例外は 500 ではなく 502 で返す
       logError("[proxy/browse-render]", err);
