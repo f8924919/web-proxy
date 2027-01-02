@@ -108,6 +108,18 @@ test("同時に打ち切られても、スレッドを作り直して処理を�
   for (let i = 0; i < 3; i++) await assertServes(promoting);
 });
 
+// 途中で打ち切れない処理が残ると、502 を返した後もスレッドが塞がり、次のページが 503 になる。
+test("ホストの長い URL を断った後も、スレッドは塞がらない", async () => {
+  const query = `${generated("é.", 1024, '<a href="//')}&tail=x/">x</a>`;
+  const res = await Promise.all([page(plain, query), page(plain, query)]);
+  assert.deepEqual(
+    res.map((r) => r.status),
+    [502, 502]
+  );
+  assert.match(res[0].body, /上限を超えた/);
+  await assertServes(plain);
+});
+
 test("時間の上限を、環境変数で変えられる", async () => {
   const elapsed = async (port) => {
     await assertServes(port);

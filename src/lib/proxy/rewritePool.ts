@@ -10,7 +10,7 @@ import { startRewriteWorker } from "./startRewriteWorker";
 
 // 1 件の処理が上限を超えた（応答は 502）。
 export class RewriteLimitError extends Error {
-  constructor(readonly limit: "time" | "memory" | "growth") {
+  constructor(readonly limit: "time" | "memory" | "growth" | "cost") {
     super(`HTML processing exceeded the limit (${limit})`);
     this.name = "RewriteLimitError";
   }

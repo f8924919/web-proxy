@@ -60,6 +60,59 @@ describe("runRewriteTask", () => {
     expect(rewrite(style(1_000_000))).toMatchObject({ ok: true });
   });
 
+  // 1 回の URL の解析は途中で打ち切れないので、解析する前に断る。
+  const longHost = `//${"é.".repeat(2000)}x/`;
+  test.each([
+    ["リンク", `<a href="${longHost}">`],
+    ["スキームの付いたリンク", `<a href="HTTP:${longHost}">`],
+    ["/ の無いスキームのリンク", `<a href="http:${longHost.slice(2)}">`],
+    ["https: のリンク", `<a href="https:${longHost}">`],
+    ["ws: のリンク", `<a href="ws:${longHost}">`],
+    ["wss: のリンク", `<a href="wss:${longHost}">`],
+    ["ftp: のリンク", `<a href="ftp:${longHost}">`],
+    ["file: のリンク", `<a href="file:${longHost}">`],
+    ["タブを挟むリンク", `<a href="/\t${longHost.slice(1)}">`],
+    ["フォーム", `<form action="${longHost}">`],
+    ["iframe", `<iframe src="${longHost}">`],
+    ["画像", `<img src="${longHost}">`],
+    ["srcset", `<img srcset="${longHost} 1x">`],
+    ["poster", `<video poster="${longHost}">`],
+    ["script", `<script src="${longHost}"></script>`],
+    ["link", `<link rel="stylesheet" href="${longHost}">`],
+    ["style", `<style>a{b:url(${longHost})}</style>`],
+    ["@import", `<style>@import "${longHost}";</style>`],
+    ["style 属性", `<p style="b:url(${longHost})">`],
+    ["meta refresh", `<meta http-equiv="refresh" content="0;url=${longHost}">`],
+    ["base", `<base href="${longHost}">`],
+    ["object", `<object data="${longHost}">`],
+    ["SVG の画像", `<svg><image href="${longHost}"/></svg>`],
+  ])("変換の要る長いホストの%sを断る", (_label, html) => {
+    expect(rewrite(`<html><body>${html}</body></html>`)).toMatchObject({
+      ok: false,
+      reason: "cost",
+    });
+  });
+
+  test("ホストの上限は、URL ごとに数える", () => {
+    const link = (host: string) => `<a href="//${host}/">x</a>`;
+    // 100 × 長さ + 6 × 長さの 2 乗が 5,000 万を超えるのは、2,879 文字から。
+    const max = "é.".repeat(1439);
+    expect(rewrite(link(max).repeat(3))).toMatchObject({ ok: true });
+    expect(rewrite(link(`${max}x`))).toMatchObject({ reason: "cost" });
+    expect(rewrite(link("日本語.example").repeat(5000)).ok).toBe(true);
+  });
+
+  test.each([
+    ["javascript:", `javascript:f('${"日本語 %40 ".repeat(1000)}')`],
+    ["mailto:", `mailto:${"a@example.com,".repeat(1000)}`],
+    ["パス", `/${"日本語".repeat(1000)}`],
+    ["\\ の後ろのパス", `//a.example\\${"日本語".repeat(1000)}`],
+    ["クエリ", `?q=${"日本語".repeat(1000)}`],
+    ["ASCII だけのホスト", `//${"a.".repeat(2000)}example/`],
+  ])("変換の要るホストの無い長いリンクは断らない: %s", (_label, href) => {
+    expect(rewrite(`<a href="${href}">x</a>`)).toMatchObject({ ok: true });
+  });
+
   test("空きメモリが足りなければ、つなげる前に止める", () => {
     jest.spyOn(v8, "getHeapStatistics").mockReturnValueOnce({
       ...v8.getHeapStatistics(),

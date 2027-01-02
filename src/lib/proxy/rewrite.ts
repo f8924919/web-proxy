@@ -8,7 +8,9 @@ import { homeUrl, type IsolationConfig } from "./isolation";
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 // http(s) の URL へ解決する。解決できない、または別のスキームなら null。
+// 1 回の解析は途中で打ち切れないので、ホストの変換に手間がかかりすぎる URL は、先に断る。
 function resolveHttp(href: string, base: string): string | null {
+  if (hostCost(hostPart(href)) > MAX_HOST_COST) throw new RewriteCostError();
   const url = URL.canParse(href, base) ? new URL(href, base) : null;
   return url && /^https?:$/.test(url.protocol) ? url.href : null;
 }
@@ -19,6 +21,8 @@ const MAX_GROWTH_CHARS = 16 * 1024 * 1024;
 const MAX_CSS_GROWTH_CHARS = 1024 * 1024;
 // 1 つの CSS ファイルで URL の解決に使ってよい手間（rewriteCss の spendCost の合計）。
 const MAX_CSS_COST = 50_000_000;
+// 1 つの URL のホストの変換に使ってよい手間（hostCost）。約 2,900 文字にあたる。
+const MAX_HOST_COST = 50_000_000;
 
 export class RewriteGrowthError extends Error {
   constructor() {
@@ -55,11 +59,14 @@ function withGrowthLimit(max: number, rewrite: () => string): string {
 }
 
 // URL のホストになり得る部分（ユーザー情報を含む）。スキームか // の後ろから、次の区切りまで。
-// URL の解析と同じく、タブと改行を無視し、\ を / とみなす。相対参照なら空文字。
+// URL の解析と同じく、タブと改行を無視し、\ を / とみなす。相対参照と、ホストを変換しない
+// スキーム（javascript: など）なら空文字。
 function hostPart(href: string): string {
   const url = href.replace(/[\t\n\r]/g, "");
   const host =
-    /^[\0- ]*(?:[a-z][a-z0-9+.-]*:[/\\]*|[/\\]{2,})([^/\\?#]*)/i.exec(url);
+    /^[\0- ]*(?:(?:https?|wss?|ftp|file):[/\\]*|[/\\]{2,})([^/\\?#]*)/i.exec(
+      url
+    );
   return host ? host[1] : "";
 }
 

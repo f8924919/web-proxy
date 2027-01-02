@@ -1,6 +1,11 @@
 import type { IsolationConfig } from "./isolation";
 import { shouldPromoteToBrowser } from "./promotion";
-import { rewriteHtml, RewriteGrowthError, RewriteMemoryError } from "./rewrite";
+import {
+  rewriteHtml,
+  RewriteCostError,
+  RewriteGrowthError,
+  RewriteMemoryError,
+} from "./rewrite";
 
 // 別スレッドで行う処理と、その結果の型。スレッドの入口（rewriteWorker.ts）と、単体テストの
 // 代役（tests/stubs/）が、同じ runRewriteTask を呼ぶ。
@@ -15,9 +20,11 @@ export type RewriteTask =
     }
   | { kind: "promote"; html: string; status: number; contentType: string };
 
+export type RewriteFailure = "growth" | "memory" | "cost" | "error";
+
 export type RewriteReply =
   | { ok: true; value: string | boolean }
-  | { ok: false; reason: "growth" | "memory" | "error"; message: string };
+  | { ok: false; reason: RewriteFailure; message: string };
 
 function run(task: RewriteTask): string | boolean {
   return task.kind === "promote"
@@ -25,8 +32,9 @@ function run(task: RewriteTask): string | boolean {
     : rewriteHtml(task.html, task.baseUrl, task.isolation);
 }
 
-function reasonOf(err: unknown): "growth" | "memory" | "error" {
+function reasonOf(err: unknown): RewriteFailure {
   if (err instanceof RewriteGrowthError) return "growth";
+  if (err instanceof RewriteCostError) return "cost";
   return err instanceof RewriteMemoryError ? "memory" : "error";
 }
 
