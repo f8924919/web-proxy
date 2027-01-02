@@ -862,7 +862,7 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 
 > 関連仕様: [プロキシ機能仕様 §認証情報の転送](../spec/features/proxy.md#認証情報の転送cookie--authorization) / [§サイト間 Cookie アイソレーション](../spec/features/proxy.md#サイト間-cookie-アイソレーション) / [§`Link` ヘッダーの書き換え](../spec/features/proxy.md#link-ヘッダーの書き換え181)
 
-レスポンスヘッダーをサニタイズする純粋関数。`BLOCKED_HEADERS`（`Content-Security-Policy` / `X-Frame-Options` / `Content-Encoding` / `Transfer-Encoding` / `Content-Length` / `Speculation-Rules`）に加えて **`Set-Cookie` を除去**し、中継 Cookie をブラウザへ返さない。`Set-Cookie` の保持は呼び出し側（`relayBrowse` / `relayAsset`）が `cookieJar.store(...)` で行うため、本関数は握り潰すだけ（#151 Phase 1）。`Set-Cookie` のスコープ化（旧 `sanitizeSetCookie` による名前接頭辞付与）は廃止した。
+レスポンスヘッダーをサニタイズする純粋関数。`BLOCKED_HEADERS`（`Content-Security-Policy` / `X-Frame-Options` / `Content-Encoding` / `Transfer-Encoding` / `Content-Length` / `Speculation-Rules` / `Clear-Site-Data`）に加えて **`Set-Cookie` を除去**し、中継 Cookie をブラウザへ返さない。`Set-Cookie` の保持は呼び出し側（`relayBrowse` / `relayAsset`）が `cookieJar.store(...)` で行うため、本関数は握り潰すだけ（#151 Phase 1）。`Set-Cookie` のスコープ化（旧 `sanitizeSetCookie` による名前接頭辞付与）は廃止した。
 
 **`Link` ヘッダー（#181）**: `targetUrl` が渡された場合は `rewriteLinkHeader(value, targetUrl)` で書き換えて維持し、渡されない・書き換え結果が空の場合は除去する（素の URL を残さない fail-closed）。
 
@@ -1079,7 +1079,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 - **`isolationConfigFromEnv(env?)`**: 無効なら `null`、使えない値なら `IsolationConfigError`。ルートの入口（`browseGuards` / `browseRedirect` / `relayAsset`）で受けて `500` にする。
 - **`isolationLabel(origin)`** / **`labelFromHost(host, config)`** / **`isolatedBrowseUrl(config, url, basePath)`** / **`homeUrl`** / **`isHomeHost`** / **`isIsolationHostname`**: 割り当てと、ホストの判定。
 - **`cookieAccess(method, headers): { send, store }`**: jar をどこまで使ってよいか。`browseSession`（`browseRelay.ts`）と `relayAsset` が使う。`store` が偽なら、ブラウズ中継では `session` を渡さない。ブラウザティアは jar を直接読むため、`jarCookie` を空にするだけでは Cookie が渡る。
-- **`isolatePageHeaders`** / **`isolateAssetHeaders`**: `sanitizeHeaders` の後に適用する。
+- **`isolatePageHeaders`** / **`isolateAssetHeaders`**: `sanitizeHeaders` の後に適用する。両モードで除くヘッダー（`Clear-Site-Data` など）は `sanitizeHeaders` に任せ、ここでは扱わない。
 
 `document.cookie` の `Domain` を除くシムは `rewrite.ts`（`stripCookieDomain` / `COOKIE_DOMAIN_SHIM_HTML`）にあり、`rewriteHtml` に分離モードの設定を渡したときだけ注入する。
 

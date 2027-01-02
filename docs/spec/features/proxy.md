@@ -536,7 +536,7 @@ URL 書き換え方式のため、すべての中継先は**単一のプロキ�
   - **HTTP では、植え付けを防ぎきれない。** 正規の Cookie が消えた後（ブラウザの再起動、大量の Cookie による追い出し）に、植え付けた ID だけが届くと、区別できない。並んで届いている間は、植え付けられた Cookie を消すまで、中継先のログインを保てない。HTTPS で使うか、[分離モード](#サブドメインによる-origin-分離156)を使う。
   - HTTP で、同じホストに `BASE_PATH` の違うインスタンスを並べ、片方がルート直下なら、もう片方に両方の Cookie が届き、攻撃が無くても中継先のログインを保てないことがある。HTTPS では起きない。
   - HTTPS でも、中継先の JS が大量の Cookie を書いて正規の Cookie を追い出すと、そのセッションのログインは失われる（植え付けた ID には入らない）。
-  - **`__Host-Http-` に未対応のブラウザ（WebKit ＝ Safari と iOS のブラウザ、対応前の古い Chromium / Firefox）では、`__Host-` として働く。** 正規の Cookie がある間は JS から上書きできないが、消えた後は書ける。中継先は、応答の `Clear-Site-Data` で消せる（分離モードでは除去している）。
+  - **`__Host-Http-` に未対応のブラウザ（WebKit ＝ Safari と iOS のブラウザ、対応前の古い Chromium / Firefox）では、`__Host-` として働く。** 正規の Cookie がある間は JS から上書きできないが、ブラウザの再起動などで消えた後は、発行し直すまで書ける。中継先の応答で消されることは、`Clear-Site-Data` の除去（[§レスポンスヘッダー処理](#レスポンスヘッダー処理)）で防ぐ。
   - WebKit は `http://localhost` の `Secure` Cookie を保存しないため、手元の HTTP で開くと、中継先のログインを保てない。Chromium と Firefox では保てる。
   - 中継ティアの往路は origin 粒度で保持分を一律転送し、元 Cookie の `Path` による絞り込みは行わない。
   - 本機能の導入前にブラウザへ保存された旧 `__pxy.<鍵>.` 形式の Cookie は往路で上流へ転送しないため不活性化し、自然失効に任せる（明示削除はしない）。再ログインが必要になる場合がある。
@@ -576,7 +576,7 @@ URL 書き換え方式のため、すべての中継先は**単一のプロキ�
   | 別のサイトからのトップレベルの POST（フォーム）                   | ×             | ◯                        |
   | 別のサイトからの fetch・素材・iframe、`Sec-Fetch-Site` が無い要求 | ×             | ×                        |
 
-- **応答ヘッダー**: 上流の `Clear-Site-Data`・`Service-Worker-Allowed`・`Access-Control-*`・`Timing-Allow-Origin`・CDN 向けの `*CDN-Cache-Control` / `Surrogate-Control` を除く。`Cache-Control` は `private` にし、`Vary: Sec-Fetch-Site` を足す。`Cross-Origin-Resource-Policy` は、ページと、Cookie を送ってよい要求への素材を `same-origin`、それ以外の素材を `cross-origin` にする。ページには `Origin-Agent-Cluster: ?1` を付ける。上流の `X-Frame-Options`（`DENY` / `SAMEORIGIN`）は、origin が中継先と 1 対 1 なのでそのまま返す。
+- **応答ヘッダー**: [§レスポンスヘッダー処理](#レスポンスヘッダー処理)の除去に加え、上流の `Service-Worker-Allowed`・`Access-Control-*`・`Timing-Allow-Origin`・CDN 向けの `*CDN-Cache-Control` / `Surrogate-Control` を除く。`Cache-Control` は `private` にし、`Vary: Sec-Fetch-Site` を足す。`Cross-Origin-Resource-Policy` は、ページと、Cookie を送ってよい要求への素材を `same-origin`、それ以外の素材を `cross-origin` にする。ページには `Origin-Agent-Cluster: ?1` を付ける。上流の `X-Frame-Options`（`DENY` / `SAMEORIGIN`）は、origin が中継先と 1 対 1 なのでそのまま返す。
 - **BASE_PATH との併用**: できる。サブドメインの URL は絶対 URL で返すため、リバースプロキシは prefix を付け直さない。プロキシ側で `BASE_PATH` を含めて組み立てる。全サブドメインで同じ prefix を剥がすこと（確認: `/app/` を剥がす nginx と Chromium で、遷移・POST・fetch・SW の登録・分離が成立）。
 
 **既知の制約**:
@@ -887,8 +887,11 @@ URL 書き換え方式（`proxyFetch` + `rewriteHtml` + `public/sw.js`）は、J
 | `Transfer-Encoding`       | 同上                                                                                                                                                                                                                                  |
 | `Content-Length`          | 上流の値（多くは圧縮時のサイズ）と、展開・書き換え後にブラウザへ返す実本文長が食い違い、ブラウザが本文を宣言長で切り詰める／`ERR_CONTENT_LENGTH_MISMATCH` を起こすのを防ぐ（#97）。除去してランタイムに再計算（または chunked）させる |
 | `Speculation-Rules`       | ブラウザがページ内の `/browse?url=...` リンクを prefetch し、各先読みがフル中継としてレート枠を消費するのを防ぐ（防御的措置）                                                                                                         |
+| `Clear-Site-Data`         | ブラウザは、中継先ではなくプロキシの origin に適用する。プロキシ自身の Cookie（セッション ID と認証）、ほかの中継先の保存データ、Service Worker まで消えるのを防ぐ                                                                    |
 
 `Content-Type` / `Cache-Control` などはそのまま維持する。
+
+> **`Clear-Site-Data` の既知の制約**: 中継ティアでは除去するだけで、中継先の分を代わりに消すことはしない。ログアウト時にこのヘッダーだけで Cookie や保存データを消すサイトでは、jar の Cookie とブラウザの保存データが残る（`Set-Cookie` による削除は反映する）。ブラウザティアでは、サーバー側のブラウザがこのヘッダーで消した Cookie は、jar からも取り除く（[§Cookie セッションウォーミング](#cookie-セッションウォーミング)）。
 
 > **`Content-Length` を除去する理由（#97）**: `proxyFetch` は `Accept-Encoding: identity` を送るが、CDN によってはこれを無視して gzip 等で応答する。このとき fetch は本文を展開して渡す一方、上流の `Content-Length` は**圧縮時のサイズ**のまま残る。`Content-Encoding` は除去するため、この値を転送すると実本文長（展開後）と宣言長が食い違い、ブラウザが本文を途中で切り詰める（例: SPA の JS が `Unterminated string in JSON` で初期化失敗）。`text/css` のように本文を作り直す経路ではランタイムが再計算するが、その他の素通し経路では上流値が残るため、`Content-Length` は一律除去してランタイムに再計算させる。
 

@@ -33,6 +33,7 @@ describe("sanitizeHeaders", () => {
     "transfer-encoding",
     "content-length",
     "speculation-rules",
+    "clear-site-data",
   ];
 
   test.each(BLOCKED)("%s ヘッダーを除去する", (name) => {

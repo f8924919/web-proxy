@@ -25,6 +25,10 @@ const BLOCKED_HEADERS = new Set([
   // ブラウザがページ内 /browse?url=... リンクを prefetch してレート枠を消費するのを防ぐ。
   // 前段 CDN が後段で注入する分はコードからは消せない（docs/spec/features/proxy.md 参照）。
   "speculation-rules",
+  // ブラウザは中継先ではなくプロキシの origin に適用する。プロキシ自身の Cookie（セッション ID と
+  // 認証）、ほかの中継先の保存データ、Service Worker まで消える。セッション ID が消えると、中継した
+  // ページの JS が植え付けられるブラウザもある（cookieJar.ts の SECURE_SESSION_COOKIE_NAME）。
+  "clear-site-data",
 ]);
 
 // プロキシ自身が生成する HTML UI レスポンス（ホーム以外：エラー / ループ案内 /
