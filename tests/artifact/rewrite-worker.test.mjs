@@ -120,6 +120,16 @@ test("ホストの長い URL を断った後も、スレッドは塞がらない
   await assertServes(plain);
 });
 
+test(".. の多い長い URL を断った後も、スレッドは塞がらない", async () => {
+  const query = `${generated("/b/..", 1024, '<a href="/LONG')}&long=900000&tail=">x</a>`;
+  const res = await Promise.all([page(plain, query), page(plain, query)]);
+  assert.deepEqual(
+    res.map((r) => r.status),
+    [502, 502]
+  );
+  await assertServes(plain);
+});
+
 test("時間の上限を、環境変数で変えられる", async () => {
   const elapsed = async (port) => {
     await assertServes(port);

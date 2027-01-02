@@ -8,9 +8,9 @@ import { homeUrl, type IsolationConfig } from "./isolation";
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 // http(s) の URL へ解決する。解決できない、または別のスキームなら null。
-// 1 回の解析は途中で打ち切れないので、ホストの変換に手間がかかりすぎる URL は、先に断る。
+// 1 回の解析は途中で打ち切れないので、手間がかかりすぎる URL は、先に断る。
 function resolveHttp(href: string, base: string): string | null {
-  if (hostCost(hostPart(href)) > MAX_HOST_COST) throw new RewriteCostError();
+  if (resolveCost(href, base) > MAX_URL_COST) throw new RewriteCostError();
   const url = URL.canParse(href, base) ? new URL(href, base) : null;
   return url && /^https?:$/.test(url.protocol) ? url.href : null;
 }
@@ -21,8 +21,8 @@ const MAX_GROWTH_CHARS = 16 * 1024 * 1024;
 const MAX_CSS_GROWTH_CHARS = 1024 * 1024;
 // 1 つの CSS ファイルで URL の解決に使ってよい手間（rewriteCss の spendCost の合計）。
 const MAX_CSS_COST = 50_000_000;
-// 1 つの URL のホストの変換に使ってよい手間（hostCost）。約 2,900 文字にあたる。
-const MAX_HOST_COST = 50_000_000;
+// 1 つの URL の解決に使ってよい手間（resolveCost）。
+const MAX_URL_COST = 50_000_000;
 
 export class RewriteGrowthError extends Error {
   constructor() {
@@ -59,10 +59,9 @@ function withGrowthLimit(max: number, rewrite: () => string): string {
 }
 
 // URL のホストになり得る部分（ユーザー情報を含む）。スキームか // の後ろから、次の区切りまで。
-// URL の解析と同じく、タブと改行を無視し、\ を / とみなす。相対参照と、ホストを変換しない
+// URL の解析と同じく、\ を / とみなす。相対参照と、ホストを変換しない
 // スキーム（javascript: など）なら空文字。
-function hostPart(href: string): string {
-  const url = href.replace(/[\t\n\r]/g, "");
+function hostPart(url: string): string {
   const host =
     /^[\0- ]*(?:(?:https?|wss?|ftp|file):[/\\]*|[/\\]{2,})([^/\\?#]*)/i.exec(
       url
@@ -80,6 +79,22 @@ function hostCost(host: string): number {
   return /[^\0-\x7f]|[%@]|xn--/i.test(host)
     ? 100 * host.length + 6 * host.length ** 2
     : 0;
+}
+
+// .. で前に戻る URL の解析は、長さの 2 乗の時間がかかる。基点の後ろから戻る分も数える。
+// パスを持たない URL（data: や javascript: の直後が / でないもの）は、.. を解釈しない。
+function dotCost(url: string, base: string): number {
+  const opaque =
+    /^[\0- ]*(?!(?:https?|wss?|ftp|file):)[a-z][a-z0-9+.-]*:(?!\/)/i.test(url);
+  return !opaque && /(?:\.|%2e){2}/i.test(url)
+    ? (url.length * (url.length + base.length)) / 240
+    : 0;
+}
+
+// 1 つの URL の解決にかかる手間の見積もり。タブと改行は、URL の解析で無視される。
+function resolveCost(href: string, base: string): number {
+  const url = href.replace(/[\t\n\r]/g, "");
+  return hostCost(hostPart(url)) + dotCost(url, base);
 }
 
 function spendGrowth(before: string, after: string): string {
@@ -917,14 +932,14 @@ export function rewriteCss(
     spendCost?.(textCost(raw));
     const href = unescapeCss(raw).trim();
     // #id はページ内の SVG（塗り・フィルター等）への参照で、URL に変えると効かなくなる。
-    spendCost?.(hostCost(hostPart(href)));
+    spendCost?.(resolveCost(href, baseUrl));
     if (!href || !isFetchedUrl(href, baseUrl)) return whole;
     // クエリとフラグメントの \ は URL の正規化で残る。CSS の文字列を閉じ損ねないよう戻す。
     return `url("${assetUrl(href, baseUrl).replace(/["\\]/g, "\\$&")}")`;
   });
   return replaceEach(urls, /@import\s+(['"])([^'"]+)\1/g, ([, , href]) => {
     spendCost?.(perReference + textCost(href));
-    spendCost?.(hostCost(hostPart(href)));
+    spendCost?.(resolveCost(href, baseUrl));
     return `@import "${assetUrl(href, baseUrl)}"`;
   });
 }

@@ -187,6 +187,7 @@ describe("CSS の書き換えの上限", () => {
   });
 
   const longHost = `${"日本.".repeat(1000)}x/`;
+  const longUp = `/${"é".repeat(100_000)}${"/b/..".repeat(10_000)}`;
   const longBase = `https://example.com/${"p".repeat(15_000)}/a.css`;
   test.each([
     ["増えない url()", "url(x:a)".repeat(30_000), undefined],
@@ -219,6 +220,19 @@ describe("CSS の書き換えの上限", () => {
       undefined,
     ],
     ["ユーザー情報の長い url()", `url(//${"a@".repeat(1500)}x/)`, undefined],
+    [".. を含む長い url()", `url(${longUp})`, undefined],
+    [".. を含む長い @import", `@import "${longUp}"`, undefined],
+    [
+      ".. を含む url() の多い CSS",
+      `url(/${"é".repeat(2_000)}${"/b/..".repeat(3_600)})`.repeat(40),
+      undefined,
+    ],
+    [
+      // 最後の /.. で短くなるので、増える大きさの上限には当たらない。
+      ".. を含む @import の多い CSS",
+      `@import "/${"é".repeat(2_000)}${"/b/..".repeat(3_600)}/..";`.repeat(40),
+      undefined,
+    ],
     ["長い基点を読み直す url()", "url(//b)".repeat(1500), longBase],
     [
       "基点のホストの長い url()",
