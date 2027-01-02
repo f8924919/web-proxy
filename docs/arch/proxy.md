@@ -26,6 +26,8 @@ src/
 │       ├── browserFetch.ts   # ヘッドレスブラウザ中継（ブラウザバック中継・ティア判定・Cookie ウォーミング）
 │       ├── egressFilter.ts   # 自前 Chromium の通信を検査するローカルプロキシ（出口フィルタ）
 │       ├── rewrite.ts        # HTML / CSS URL 書き換え（SW 登録・GET フォーム横取り（keydown(Enter)・絶対クロスオリジン action 含む。#164）・クリックナビ横取り（history.pushState/replaceState 上書き・Navigation API navigate 横取り含む。#172）・document.domain シム・実行時リクエスト横取りシム（pg() フォールバック含む。#172／動的挿入要素の src 横取り＝buildElementSrcRewrite 含む。#174）<script> 注入含む）
+│       ├── rewritePool.ts    # HTML の処理を別スレッドで行い、時間とメモリの上限で打ち切る
+│       ├── startRewriteWorker.ts / rewriteWorker.ts / rewriteTask.ts # 別スレッドの起動・入口・処理の本体
 │       ├── injectedHelpers.ts # 注入スクリプトに埋め込む純粋関数（1 つの関数にまとめて埋め込む。#387）
 │       ├── proxyPath.ts      # アセット中継 URL スキーム（パス反映）の組み立て・復元（純粋関数。#100）
 │       ├── browsePath.ts     # ブラウズ URL スキーム（パス反映）の組み立て・復元（純粋関数。#115）
@@ -87,12 +89,13 @@ public/
    - 受信リクエストの Cookie / Authorization を転送（[機能仕様 §認証情報の転送](../spec/features/proxy.md#認証情報の転送cookie--authorization)）
    - POST・/api/proxy は対象外で常に中継ティア
 4b. 自動ティア昇格（GET の text/html・allowlist 未昇格のみ）: autoPromoteEnabledFromEnv() が有効で
-   shouldPromoteToBrowser(html, status, contentType) が崩れ/チャレンジを検出し、かつ promotionGuard が
+   別スレッドの shouldPromoteToBrowser(html, status, contentType) が崩れ/チャレンジを検出し、かつ promotionGuard が
    同一 host+path を再昇格抑止しない場合、browserFetch で再取得して結果を差し替える
    （失敗時は初回の中継応答へフォールバック。昇格結果はローカル変数へ受け、本文読み取りまで
    成功して初めてまとめて差し替える＝混在応答にしない。#253。[機能仕様 §ヒューリスティック自動ティア昇格](../spec/features/proxy.md#ヒューリスティック自動ティア昇格崩れチャレンジ検出)）
 5. text/html は readTextWithLimit(res, maxBufferBytesFromEnv()) で上限内に読み
-   （超過は BodyTooLargeError → 413。#134）、rewriteHtml(html, finalUrl) でアドレスバー HTML を
+   （超過は BodyTooLargeError → 413。#134）、別スレッドの rewriteHtml(html, finalUrl)（rewritePool.ts。
+   上限の超過は 502、混雑は 503）でアドレスバー HTML を
    先頭に注入 + URL 書き換え（baseUrl はリダイレクト追従後の最終 URL。#42。
    [機能仕様 §リダイレクト追従](../spec/features/proxy.md#リダイレクト追従)）。
    非 HTML は res.body をストリーム透過（上限対象外）
@@ -155,7 +158,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
    null（Retry-After が上限超）なら 429 を即透過。値が返れば res.body を cancel し sleep 後に
    再 proxyFetch（[機能仕様 §アセット中継の上流 429 リトライ](../spec/features/proxy.md#アセット中継の上流-429-リトライretry-after-尊重166)）
 5. Content-Type が text/css → readTextWithLimit(res, maxBufferBytesFromEnv()) で
-   上限内に読み（超過は BodyTooLargeError → 413）、rewriteCss(css, finalUrl)
+   上限内に読み（超過は BodyTooLargeError → 413）、rewriteCssFile(css, finalUrl)
    （baseUrl は追従後の最終 URL。#42。サイズ上限は #134）。
    text/css 以外は res.body をストリーム透過（上限対象外）
 6. headers.sanitize(responseHeaders)
@@ -608,6 +611,17 @@ interface RbiBackend {
 
 ### HTML 書き換え（`node-html-parser` 使用）
 
+信頼できない入力に当てるため、本文の大きさに比例する時間で終わる書き方にする。上限（[§rewritePool.ts](#srclibproxyrewritepoolts)）は、知らない遅さに備える最後の守りとして別に置く。
+
+- 要素の一覧は `getElementsByTagName("*")` で 1 回だけ作り、そこから選ぶ。`querySelectorAll` は、入れ子の深さの 2 乗の時間がかかる。
+- 要素を取り除くときは、`remove()` を 1 つずつ呼ばず、まとめて行う（`removeAll`）。
+- 増える文字数は、URL を作るたびに数える（`spendGrowth`）。つなげた後で数えると、つなげる時点の確保でメモリが尽きる。
+- 空要素（`<br>` など）は、文書に現れた綴りを `voidTag` で渡す。パーサーは `<Br>` を空要素と認識せず、`parseNoneClosedTags` と組み合わさると、後ろの内容が出力から消える。
+- 開始タグの直後への挿入は、タグの先頭と `>` を 2 段で探す（`insertAfterTag`）。
+- `parse` には `parseNoneClosedTags: true` を渡す。既定では、閉じないタグが消えて `<body>` などの注入先を失い、消す処理にも 2 乗の時間がかかる。
+
+変えるときは、`rewrite.test.ts` と `tests/artifact/rewrite-worker.test.mjs` の「大量にある」の試験に、その書き方を足す。
+
 相対 URL は `baseUrl` を基準に絶対 URL へ変換してからエンコードする。
 
 | 対象                                                                                                 | 書き換え先                                                                                                                                                                                                                                                                                               |
@@ -644,7 +658,9 @@ interface RbiBackend {
 
 `url(...)` の正規表現（`CSS_URL`）は、中継先の CSS という信頼できない入力に当てる。同じ文字列を複数の選択肢で読める形にすると、閉じない `url(` に 16 進エスケープを並べるだけで処理時間が指数的に増え、サーバーが止まる。1 文字ずつの選択の繰り返しも、数 MB の `data:` URL でスタックがあふれる。変えるときは `rewrite.test.ts` の「固まらない」の試験に、その書き方を足す。
 
-`rewriteCss` は fetch した `text/css`（`relayAsset`）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
+CSS ファイルの中継は応答を返すスレッドで動くので、`rewriteCssFile` は、増える文字数のほかに URL の解決の手間も数える（`spendCost`）。時間ではなく見積もりで数えるのは、サーバーの混み具合で結果が変わらないようにするため。見積もりは、エスケープを戻すなどの処理をする前に渡す。`URL` の解析は参照ごとに基点も読み直すので、その分も数に入れる。`String.replace` は一致をすべて集めてから関数を呼び、途中で打ち切っても時間が減らないため、1 つずつ置き換える（`replaceEach`）。
+
+`rewriteCss` は fetch した `text/css`（`relayAsset`。上限を付けた `rewriteCssFile` から呼ぶ）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
 
 ### アドレスバー注入
 
@@ -792,6 +808,29 @@ document に click を capture で委任（動的リンクにも効き、SPA の
 - **`<script>` / `<link>` の SRI 除去**: `script[src]` / `link[href]` を書き換える際は `integrity`/`crossorigin` を除去する（サーバー側書き換えと同じ。/api/proxy 経由でハッシュ不一致ブロックを防ぐ。#188）。
 - **既知の制限**: `document.write` / `document.writeln` は対象外（`MutationObserver` の事後補正のみ＝解析時の誤フェッチが先行し得る）。別オリジン iframe 内は当該フレームのシムが担う。CSS `url()`/`@import` は対象外。
 - **テスト**: `buildElementSrcRewrite`（純粋関数）を単体テスト対象とする。挿入メソッド/setter/setAttribute/パーサ挿入/MutationObserver の配線（ブラウザ I/O）は[テスト方針](../testing/policy.md)により単体対象外（jsdom で代表配線を確認しつつ、最終的に方式B で実測検証）。
+
+---
+
+## `src/lib/proxy/rewritePool.ts`
+
+> 関連仕様: [機能仕様 §HTML の処理時間とメモリの上限](../spec/features/proxy.md#html-の処理時間とメモリの上限)。
+
+**役割**: HTML の処理（`rewriteHtml` と `shouldPromoteToBrowser`）を `worker_threads` で行い、時間とメモリの上限で打ち切る。同じスレッドの中では、動いている正規表現や解析を途中で止める手段が無い。
+
+| ファイル                | 役割                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------ |
+| `rewritePool.ts`        | 割り当て・待ち行列・打ち切り・作り直し（`RewritePool`）、環境変数の解釈              |
+| `startRewriteWorker.ts` | スレッドの起動。ビルドが入口を成果物に含める形（`new Worker(new URL(…))`）だけを置く |
+| `rewriteWorker.ts`      | スレッドの入口                                                                       |
+| `rewriteTask.ts`        | スレッドの中の処理。例外を結果に変える                                               |
+
+- **使い回し**: スレッドは最初の要求で起動し、終わっても捨てない。捨てるのは、打ち切ったときと、異常終了したときだけ。代わりは、前のスレッドが止まり終えてから、次の要求で起動する（同時に使うメモリを「スレッドの数 × 上限」に収めるため）。
+- **時間の上限**: 読み込みの遅い大きなページを巻き込まないよう、本文の長さに応じて延ばす。`setTimeout` は 2^31 以上の値を 1 ミリ秒として扱うため、環境変数の値に上限を設ける。
+- **途中で止められない処理**: スレッドの中断は、JavaScript の実行の合間にしか効かない。1 回の呼び出しが長引く標準関数では、`terminate()` がその終わりを待つので、スレッドが塞がったままになる。URL の解析は、国際化ドメイン名の長いホストと、`..` で前に戻る長いパスで長引くため、解決する前に手間を見積もり（`resolveCost`）、多すぎれば断る（`resolveHttp`）。書き換えに標準関数の呼び出しを足すときは、入力の長さに比例する時間で終わるかを確かめる。
+- **メモリの上限**: `resourceLimits.maxOldGenerationSizeMb`。超えるとそのスレッドだけが `ERR_WORKER_OUT_OF_MEMORY` で終わる。ただし、残りを大きく超える 1 回の確保では、V8 がプロセスごと止める。大きな確保が起きる所は、先に確かめて止める: 受け取り（`run` の本文の大きさの検査）、URL の展開（`spendGrowth`）、出力の連結（`ensureHeap`）。スクリプトを挟むのは、解析した結果を手放してから行う。書き換えに大きな文字列を作る処理を足すときは、同じ検査を足す。
+- **IP ごとの待ち行列**: 同時に使う数だけを制限すると、1 つの IP が待ち行列を埋めて、ほかの利用者を `503` にできるため、待つ数も制限する。
+- **共有範囲**: `relayConcurrencyLimiter` と同じく、プロセスごとに 1 つ。
+- **テスト**: `RewritePool` は、起動の関数を差し替えて Jest で確かめる。Jest は `import.meta.url` を使う起動を読み込めないので、ほかのテストでは `startRewriteWorker.ts` を、同じ処理をその場で行う代役（`tests/stubs/`）に替える。本物のスレッドは、ビルド後の `tests/artifact/rewrite-worker.test.mjs` で確かめる。
 
 ---
 
@@ -1189,6 +1228,7 @@ const store = new Map<string, number[]>();
 
 - `logLevelFromEnv(env = process.env)`: `PROXY_LOG_LEVEL` を読み、`silent` / `error` / `warn` / `info` / `debug` のいずれかを返す純粋関数（`*FromEnv` パターン）。未知値・未設定は既定 **`error`**。
 - `maskSensitive(text)`: 任意文字列から **URL（`scheme://…`）・IPv4 / IPv6・素のホスト名（ドメイン）** を正規表現で検出し、`[redacted-url]` / `[redacted-ip]` / `[redacted-host]` へ置換する純粋関数。閲覧先ホスト自体が機微なため**全面 redact**（origin やパスを残さない）。安全側に倒すため過剰一致（例: メッセージ中の `foo.bar` 風トークン）は許容する。
+  伏せる前に 4,000 文字へ切り詰める（`clip`）。正規表現の時間が長さの 2 乗で延び、メッセージには中継先が決めた長いホスト名が入り得るため。切れ目に掛かった語は、一部だけ残ると伏せられないので、丸ごと捨てる。
 - `formatError(err, includeStack = false)`: `Error` を `name: maskSensitive(message)` へ整形する。`name`（エラークラス名）は機微でないため残し、`message` と `cause`（ネイティブ fetch 失敗は `cause` にホストを含む）は redact する。`includeStack` 時のみスタックを redact 付きで添える。**`cause` は上限付き（5 段）で連鎖を辿る**（#236）。上流 fetch の失敗は `FetchTimeoutError` → `TypeError: fetch failed` → ランタイム側の実エラー、と多段になるため、1 段だけの展開では根本原因が出力されない（実際に #236 の切り分けを困難にした）。上限は `findSsrfCause`（`src/lib/proxy/fetch.ts`）と揃え、循環参照でも停止する。
 - `logError(label, err)`: `logLevelFromEnv()` が `error` 以上のときだけ `console.error(label, formatError(err, level === "debug"))` を出力する。`silent` では何も出さない。スタックは `debug` のみ。
 

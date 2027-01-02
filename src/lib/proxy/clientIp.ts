@@ -7,7 +7,7 @@
 // せず単一のグローバルバケット（"unknown"）にフォールバックする（fail-safe）。
 
 // 信頼するヘッダー未設定・値欠落時に用いる fail-safe な単一バケットキー。
-const GLOBAL_BUCKET = "unknown";
+export const UNKNOWN_CLIENT_IP = "unknown";
 
 export interface ClientIpConfig {
   // 信頼して採用するクライアント IP ヘッダー名（小文字）。null なら転送ヘッダーを信頼しない。
@@ -25,17 +25,17 @@ export function clientIpConfigFromEnv(
 }
 
 // レート制限のバケットキーに使うクライアント IP を解決する純粋関数。信頼ヘッダーが設定
-// されていればその値を採用し、未設定・値欠落なら GLOBAL_BUCKET を返す。呼び出し側は既定
+// されていればその値を採用し、未設定・値欠落なら UNKNOWN_CLIENT_IP を返す。呼び出し側は既定
 // 引数で env を解決するため getClientIp(req.headers) のまま利用できる。
 export function getClientIp(
   headers: Headers,
   config: ClientIpConfig = clientIpConfigFromEnv()
 ): string {
   const { trustedHeader } = config;
-  if (!trustedHeader) return GLOBAL_BUCKET;
+  if (!trustedHeader) return UNKNOWN_CLIENT_IP;
 
   const raw = headers.get(trustedHeader)?.trim();
-  if (!raw) return GLOBAL_BUCKET;
+  if (!raw) return UNKNOWN_CLIENT_IP;
 
   // X-Forwarded-For は "client, proxy1, proxy2, …" と左→右に積まれ、最左はクライアントが
   // 詐称可能。信頼プロキシが付与する最右の値を採用する（単一信頼プロキシ構成の実クライアント）。
@@ -44,7 +44,7 @@ export function getClientIp(
       .split(",")
       .map((p) => p.trim())
       .filter(Boolean);
-    return parts[parts.length - 1] ?? GLOBAL_BUCKET;
+    return parts[parts.length - 1] ?? UNKNOWN_CLIENT_IP;
   }
   return raw;
 }

@@ -70,6 +70,58 @@ describe("maskSensitive（#138）", () => {
   });
 });
 
+describe("長い文字列の伏せ字", () => {
+  const LIMIT = 4000;
+
+  test("上限までの文字列は、切り詰めない", () => {
+    const text = "あ ".repeat(LIMIT / 2);
+    expect(maskSensitive(text)).toBe(text);
+  });
+
+  test.each([" ", "\n", "\t", "\u3000"])(
+    "区切り %j の手前までを残す",
+    (sep) => {
+      const text = `あ${sep}`.repeat(LIMIT);
+      expect(maskSensitive(text)).toBe(
+        `${text.slice(0, LIMIT - 1)} [truncated]`
+      );
+    }
+  );
+
+  test("上限を超えた分と、途中で切れた語を捨てる", () => {
+    const text = `ENOTFOUND ${"a-b.".repeat(20_000)}example`;
+    expect(maskSensitive(text)).toBe("ENOTFOUND [truncated]");
+    expect(maskSensitive("x".repeat(LIMIT + 1))).toBe(" [truncated]");
+  });
+
+  // 切れ目がどこに来ても、値の一部が残らないことを、1 文字ずつずらして確かめる。
+  test.each([
+    "https://secret.example.com/path?q=1",
+    "secret.example.com",
+    "169.254.169.254",
+    "2001:db8::abcd:1",
+    "http://[2001:db8::abcd:1]:8080/",
+  ])("切れ目に掛かった %s を残さない", (value) => {
+    for (let shift = 0; shift <= value.length + 2; shift++) {
+      const pad = "あ".repeat(LIMIT - shift - 1) + " ";
+      const masked = maskSensitive(`${pad}${value} ${"後".repeat(100)}`);
+      const rest = masked.slice(pad.length);
+      expect(rest).toMatch(
+        /^(?:\[redacted-(?:url|host|ip)\]\S*)? ?\[truncated\]$/
+      );
+      expect(rest).not.toMatch(/secret|example|169|254|2001|db8|abcd/);
+    }
+  });
+
+  test("原因の例外とスタックも切り詰める", () => {
+    const long = `getaddrinfo ENOTFOUND ${"a.".repeat(50_000)}example`;
+    const err = new Error(long, { cause: new Error(long) });
+    const out = formatError(err, true);
+    expect(out.length).toBeLessThan(3 * LIMIT);
+    expect(out).not.toContain("a.a");
+  });
+});
+
 describe("formatError（#138）", () => {
   test("name（クラス名）は残し message は redact する", () => {
     const err = new TypeError("fetch failed for https://a.example.com/x");

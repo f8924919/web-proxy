@@ -25,12 +25,23 @@ export function logLevelFromEnv(
   return "error";
 }
 
+// 伏せ字にする文字数の上限。正規表現の時間が、長さの 2 乗で延びるため。
+const MAX_MASK_CHARS = 4000;
+
+// 長い文字列を切り詰める。途中で切れた語は、ホスト名などの一部が伏せられずに残るので、丸ごと捨てる。
+function clip(text: string): string {
+  if (text.length <= MAX_MASK_CHARS) return text;
+  let end = MAX_MASK_CHARS;
+  while (end > 0 && !/\s/.test(text[end])) end--;
+  return `${text.slice(0, end)} [truncated]`;
+}
+
 // 任意文字列から機微トークン（URL・IP・素のホスト名）を伏せる純粋関数。
 // 閲覧先ホスト自体が機微なため origin・パスを残さず全面 redact する。
 // 安全側に倒すため、非機微トークンを過剰一致でマスクし得る点は許容する（#138）。
 export function maskSensitive(text: string): string {
   return (
-    text
+    clip(text)
       // scheme://… 形式の URL（最優先。ホスト＋パス＋クエリをまとめて伏せる）
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[redacted-url]")
       // IPv4

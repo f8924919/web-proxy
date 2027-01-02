@@ -152,6 +152,136 @@ describe("relayAsset のステータス写像（② 本文展開の catch）", (
   });
 });
 
+// 仕様: docs/spec/features/proxy.md §CSS URL 書き換え
+describe("CSS の書き換えの上限", () => {
+  // 基点の URL が 1,000 文字を超えるので、1 つの参照で 1,000 文字以上増える。
+  const finalUrl = `https://example.com/${"p".repeat(1000)}/a.css`;
+  const relay = async (css: string, base = finalUrl) => {
+    mockProxyFetch.mockResolvedValueOnce({
+      response: new Response(css, { headers: { "content-type": "text/css" } }),
+      finalUrl: base,
+    });
+    const res = await relayAsset(makeRequest(), TARGET);
+    return { status: res.status, body: await res.text() };
+  };
+
+  test.each([
+    ["url()", "url(a)"],
+    ["@import", '@import "a";'],
+  ])("1Mi 文字を超えて増える%sは、本文を返さず 502", async (_label, unit) => {
+    expect(await relay(unit.repeat(1100))).toEqual({
+      status: 502,
+      body: "Bad Gateway",
+    });
+  });
+
+  test("上限は 1 つの CSS ごとに数え、超えた後の中継に影響しない", async () => {
+    await relay("url(a)".repeat(1100));
+    for (let i = 0; i < 3; i++) {
+      const { status, body } = await relay("url(a)".repeat(900));
+      expect(status).toBe(200);
+      expect(body.match(/\/api\/proxy\/https\/example\.com/g)).toHaveLength(
+        900
+      );
+    }
+  });
+
+  const longHost = `${"日本.".repeat(1000)}x/`;
+  const longUp = `/${"é".repeat(100_000)}${"/b/..".repeat(10_000)}`;
+  const longBase = `https://example.com/${"p".repeat(15_000)}/a.css`;
+  test.each([
+    ["増えない url()", "url(x:a)".repeat(30_000), undefined],
+    ["増えない @import", '@import "x:a";'.repeat(30_000), undefined],
+    ["data: の url()", "url(data:,)".repeat(30_000), undefined],
+    ["長い url()", `url(x:${"a".repeat(5_000_000)})`, undefined],
+    [
+      "エスケープの多い url()",
+      `url("x:${"\\\\".repeat(1_000_000)}")`,
+      undefined,
+    ],
+    ["タブの多い url()", `url("x:${"a\t".repeat(1_000_000)}")`, undefined],
+    ["タブの多い @import", `@import "x:${"a\t".repeat(1_000_000)}"`, undefined],
+    ["長い @import", `@import "x:${"a".repeat(5_000_000)}"`, undefined],
+    ["ホストの長い url()", `url(//${longHost})`, undefined],
+    ["ホストの長い @import", `@import "//${longHost}"`, undefined],
+    ["スキームの後ろのホストの長い url()", `url(http:${longHost})`, undefined],
+    ["タブを挟む url()", `url("/\t/${longHost}")`, undefined],
+    ["空白で始まる @import", `@import " //${longHost}"`, undefined],
+    ["エスケープで始まる url()", `url(\\2f\\2f ${longHost})`, undefined],
+    ["\\ で始まる @import", `@import "\\\\${longHost}"`, undefined],
+    [
+      "% の多いホストの url()",
+      `url(//${"%E6%97%A5.".repeat(400)}x/)`,
+      undefined,
+    ],
+    [
+      "XN-- の長いホストの url()",
+      `url(//XN--${"a9".repeat(1500)}/)`,
+      undefined,
+    ],
+    ["ユーザー情報の長い url()", `url(//${"a@".repeat(1500)}x/)`, undefined],
+    [".. を含む長い url()", `url(${longUp})`, undefined],
+    [".. を含む長い @import", `@import "${longUp}"`, undefined],
+    [
+      ".. を含む url() の多い CSS",
+      `url(/${"é".repeat(2_000)}${"/b/..".repeat(3_600)})`.repeat(40),
+      undefined,
+    ],
+    [
+      // 最後の /.. で短くなるので、増える大きさの上限には当たらない。
+      ".. を含む @import の多い CSS",
+      `@import "/${"é".repeat(2_000)}${"/b/..".repeat(3_600)}/..";`.repeat(40),
+      undefined,
+    ],
+    ["長い基点を読み直す url()", "url(//b)".repeat(1500), longBase],
+    [
+      "基点のホストの長い url()",
+      "url(x:a)".repeat(1000),
+      `https://${"xn--wgv71a119e.".repeat(14)}example/a.css`,
+    ],
+  ])("手間のかかりすぎる%sは、本文を返さず 502", async (_label, css, base) => {
+    expect(await relay(css, base)).toEqual({
+      status: 502,
+      body: "Bad Gateway",
+    });
+  });
+
+  test("参照の多いフォントの CSS は、手間の上限に当たらない", async () => {
+    const face = "url(https://日本語.example/s/font/v1/0123456789abcdef.woff2)";
+    const css = face.repeat(5000);
+    const { status } = await relay(css, "https://日本語.example/css?family=a");
+    expect(status).toBe(200);
+  });
+
+  test("手間の上限は、参照の数で決まる", async () => {
+    // 1 つの参照で 1,000 + 3 × 25 + 10 × 3 = 1,105。45,248 個までが上限に収まる。
+    const base = "https://example.com/a.css";
+    expect((await relay("url(x:a)".repeat(45_200), base)).status).toBe(200);
+    expect((await relay("url(x:a)".repeat(45_300), base)).status).toBe(502);
+  });
+
+  test.each(["", "/"])(
+    "相対参照 %s… の名前は、ホストとして数えない",
+    async (p) => {
+      const css = `url(${p}${"%E5%95%86".repeat(10)}.png)`.repeat(5000);
+      const { status } = await relay(css, "https://example.com/a.css");
+      expect(status).toBe(200);
+    }
+  );
+
+  test("数 MB の data: は、手間の上限に当たらない", async () => {
+    const css = `url(data:font/woff2;base64,${"A".repeat(9_000_000)})`;
+    expect(await relay(css)).toEqual({ status: 200, body: css });
+  });
+
+  test("元から長い URL は、増えた分だけを数える", async () => {
+    const css = `url(${finalUrl})`.repeat(1100);
+    const { status, body } = await relay(css);
+    expect(status).toBe(200);
+    expect(body.length).toBeGreaterThan(css.length);
+  });
+});
+
 // 仕様: docs/spec/features/proxy.md §非 GET 中継のリクエストヘッダー転送
 test.each(["GET", "POST", "PUT", "PATCH", "DELETE"])(
   "%s の中継で、トークンと利用者の IP を proxyFetch に渡さない（#388）",

@@ -12,6 +12,9 @@ const config: Config = {
   setupFilesAfterEnv: ["<rootDir>/jest.setup.ts"],
   testMatch: ["<rootDir>/tests/**/*.test.ts", "<rootDir>/src/**/*.test.ts"],
   moduleNameMapper: {
+    // Jest は import.meta.url を使う Worker の起動を読み込めない。同じ処理を、同じスレッドで
+    // 行う代役に差し替える。本物は npm run test:build で確かめる。
+    "/startRewriteWorker$": "<rootDir>/tests/stubs/startRewriteWorker.ts",
     "^@/(.*)$": "<rootDir>/src/$1",
   },
 };

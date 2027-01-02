@@ -6,7 +6,7 @@ import {
   readTextWithLimit,
   maxBufferBytesFromEnv,
 } from "@/lib/proxy/fetch";
-import { rewriteCss } from "@/lib/proxy/rewrite";
+import { rewriteCssFile } from "@/lib/proxy/rewrite";
 import {
   sanitizeHeaders,
   forwardableRequestHeaders,
@@ -213,7 +213,8 @@ export async function relayAsset(
         // サイズ上限を課す（超過は BodyTooLargeError → 413。#134）。
         const css = await readTextWithLimit(res, maxBufferBytesFromEnv());
         // baseUrl はリダイレクト追従後の最終 URL を用いる（#42）。
-        const rewritten = rewriteCss(css, finalUrl);
+        // 増えすぎる CSS と、手間のかかりすぎる CSS は例外になり、下の catch で 502 にする。
+        const rewritten = rewriteCssFile(css, finalUrl);
         outHeaders.set("Content-Type", "text/css; charset=utf-8");
         return new Response(rewritten, {
           status: res.status,
