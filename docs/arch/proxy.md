@@ -617,6 +617,7 @@ interface RbiBackend {
 - 要素を取り除くときは、`remove()` を 1 つずつ呼ばず、まとめて行う（`removeAll`）。
 - 増える文字数は、URL を作るたびに数える（`spendGrowth`）。つなげた後で数えると、つなげる時点の確保でメモリが尽きる。
 - 空要素（`<br>` など）は、文書に現れた綴りを `voidTag` で渡す。パーサーは `<Br>` を空要素と認識せず、`parseNoneClosedTags` と組み合わさると、後ろの内容が出力から消える。
+- URL の解析には `URL.parse` を使う（`parseUrl`）。`URL.canParse` は、Node の版によって正しい URL にも `false` を返すため使わない。`new URL` の例外は、不正な URL が多いと遅くなるので、`URL.parse` の無い古い Node（20.9 や 22.0 など）だけで使う。その版では、不正な URL の多いページは時間の上限に当たりやすく、CSS では応答が止まる時間が延びる。
 - 開始タグの直後への挿入は、タグの先頭と `>` を 2 段で探す（`insertAfterTag`）。
 - `parse` には `parseNoneClosedTags: true` を渡す。既定では、閉じないタグが消えて `<body>` などの注入先を失い、消す処理にも 2 乗の時間がかかる。
 

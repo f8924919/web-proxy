@@ -108,6 +108,16 @@ test("同時に打ち切られても、スレッドを作り直して処理を�
   for (let i = 0; i < 3; i++) await assertServes(promoting);
 });
 
+test("URL の多いページを続けて処理しても、書き換えは漏れない", async () => {
+  const css = "a{b:url(\\68 ttps://m\u00fcnchen.example/a.png)}";
+  for (let i = 0; i < 4; i++) {
+    const { status, body } = await page(plain, generated(css, 256, "<style>"));
+    assert.equal(status, 200);
+    assert.match(body, /\/api\/proxy\/https\/xn--mnchen-3ya\.example\//);
+    assert.doesNotMatch(body, /ttps:\/\/m\u00fcnchen/);
+  }
+});
+
 // 途中で打ち切れない処理が残ると、502 を返した後もスレッドが塞がり、次のページが 503 になる。
 test("ホストの長い URL を断った後も、スレッドは塞がらない", async () => {
   const query = `${generated("é.", 8, '<a href="//')}&tail=x/">x</a>`;
