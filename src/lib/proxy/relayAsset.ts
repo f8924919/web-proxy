@@ -41,11 +41,7 @@ import {
   computeRetryWaitMs,
   sleep,
 } from "@/lib/proxy/retry";
-import {
-  proxyAuthConfigFromEnv,
-  isAuthorized,
-  AUTH_HEADER_NAME,
-} from "@/lib/proxy/auth";
+import { authorizeRelay } from "@/lib/proxy/authGuard";
 import { logError } from "@/lib/logger";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
@@ -73,13 +69,11 @@ export async function relayAsset(
   // 任意の共有トークン認証（#148）。有効かつ未認証ならアセットは HTML フォームではなく
   // 401（プレーン）で弾く。通常はページ自体が先に 401 で止まるため、ここに来るのは Cookie
   // 欠落時に限られる。レート制限・同時接続スロットを消費する前に検査する。
-  if (
-    !isAuthorized(
-      req.headers.get(AUTH_HEADER_NAME),
-      req.headers.get("cookie"),
-      proxyAuthConfigFromEnv()
-    )
-  ) {
+  const auth = authorizeRelay(req.headers);
+  if (auth === "limited") {
+    return new Response("Too Many Requests", { status: 429 });
+  }
+  if (auth === "denied") {
     return new Response("Unauthorized", { status: 401 });
   }
 
