@@ -110,7 +110,7 @@ test("同時に打ち切られても、スレッドを作り直して処理を�
 
 // 途中で打ち切れない処理が残ると、502 を返した後もスレッドが塞がり、次のページが 503 になる。
 test("ホストの長い URL を断った後も、スレッドは塞がらない", async () => {
-  const query = `${generated("é.", 1024, '<a href="//')}&tail=x/">x</a>`;
+  const query = `${generated("é.", 8, '<a href="//')}&tail=x/">x</a>`;
   const res = await Promise.all([page(plain, query), page(plain, query)]);
   assert.deepEqual(
     res.map((r) => r.status),
@@ -120,15 +120,22 @@ test("ホストの長い URL を断った後も、スレッドは塞がらない
   await assertServes(plain);
 });
 
-test(".. の多い長い URL を断った後も、スレッドは塞がらない", async () => {
-  const query = `${generated("/b/..", 1024, '<a href="/LONG')}&long=900000&tail=">x</a>`;
-  const res = await Promise.all([page(plain, query), page(plain, query)]);
-  assert.deepEqual(
-    res.map((r) => r.status),
-    [502, 502]
-  );
-  await assertServes(plain);
-});
+const TAIL = '">x</a><a href="/next">y</a>';
+for (const [label, query] of [
+  ["ホストの長い", generated("é.", 1024, '<a href="//')],
+  [".. の多い", `${generated("/b/..", 1024, '<a href="/LONG')}&long=900000`],
+]) {
+  test(`${label}、長すぎる URL は置き換え、ページは返す`, async () => {
+    const url = `${query}&tail=${encodeURIComponent(TAIL)}`;
+    const res = await Promise.all([page(plain, url), page(plain, url)]);
+    for (const { status, body } of res) {
+      assert.equal(status, 200);
+      assert.match(body, /<a href="about:invalid">x</);
+      assert.match(body, /href="\/browse\/[^"]+\/next"/);
+    }
+    await assertServes(plain);
+  });
+}
 
 test("時間の上限を、環境変数で変えられる", async () => {
   const elapsed = async (port) => {
@@ -146,7 +153,7 @@ test("書き換えで増えすぎるページでも、サーバーは動き続�
   const head = `<html><head><base href="https://a.example/LONG/"></head><body>`;
   const res = await page(
     plain,
-    `${generated("<a href=x></a>", 28, head)}&long=100000`
+    `${generated("<a href=x></a>", 175, head)}&long=16000`
   );
   assert.equal(res.status, 502);
   assert.match(res.body, /上限を超えた/);

@@ -7,12 +7,45 @@ import { homeUrl, type IsolationConfig } from "./isolation";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
-// http(s) の URL へ解決する。解決できない、または別のスキームなら null。
-// 1 回の解析は途中で打ち切れないので、手間がかかりすぎる URL は、先に断る。
+// 1 つの URL の長さの上限（文字。# の後ろは除く）。1 回の解析は途中で打ち切れず、長さの 2 乗の時間がかかる形が
+// ある。これより長い URL は、要求しても、ヘッダーの大きさの上限（Node の既定で 16 KiB）で断られる。
+const MAX_URL_CHARS = 16 * 1024;
+// 長すぎる URL の代わりに書く値。ブラウザは何も取得しない。元の URL を残すと、中継先へ直接つながる。
+const INVALID_URL = "about:invalid";
+
+// http(s) の URL へ解決する。解決できない、または別のスキームなら null。長すぎれば INVALID_URL。
+// 国際化ドメイン名などの変換は、長さの上限の中でも手間がかかるので、解析する前に断る。
 function resolveHttp(href: string, base: string): string | null {
-  if (resolveCost(href, base) > MAX_URL_COST) throw new RewriteCostError();
+  if (isTooLong(href)) return INVALID_URL;
+  if (hostCost(hostPart(withoutTabs(href))) > MAX_HOST_COST)
+    throw new RewriteCostError();
   const url = URL.canParse(href, base) ? new URL(href, base) : null;
-  return url && /^https?:$/.test(url.protocol) ? url.href : null;
+  if (!url || !/^https?:$/.test(url.protocol)) return null;
+  // 解決すると、基点の分と、% での符号化の分だけ長くなる。
+  return sentLength(url.href) > MAX_URL_CHARS ? INVALID_URL : url.href;
+}
+
+// タブと改行は、URL の解析で無視される。
+function withoutTabs(href: string): string {
+  return href.replace(/[\t\n\r]/g, "");
+}
+
+// パスを持たない URL（data: や javascript: の直後が / でないもの）か。長くても解析は遅くならず、
+// 中継先へもつながらない。
+function isOpaque(href: string): boolean {
+  return /^[\0- ]*(?!(?:https?|wss?|ftp|file):)[a-z][a-z0-9+.-]*:(?!\/)/i.test(
+    withoutTabs(href)
+  );
+}
+
+// 要求で送られる部分の長さ。# の後ろは送られず、長くても解析は遅くならない。
+function sentLength(url: string): number {
+  const hash = url.indexOf("#");
+  return hash < 0 ? url.length : hash;
+}
+
+function isTooLong(href: string): boolean {
+  return sentLength(href) > MAX_URL_CHARS && !isOpaque(href);
 }
 
 // 1 ページの書き換えで増えてよい文字数。URL は中継先が決めるので、長さの合計に上限を設ける。
@@ -21,8 +54,8 @@ const MAX_GROWTH_CHARS = 16 * 1024 * 1024;
 const MAX_CSS_GROWTH_CHARS = 1024 * 1024;
 // 1 つの CSS ファイルで URL の解決に使ってよい手間（rewriteCss の spendCost の合計）。
 const MAX_CSS_COST = 50_000_000;
-// 1 つの URL の解決に使ってよい手間（resolveCost）。
-const MAX_URL_COST = 50_000_000;
+// 1 つの URL のホストの変換に使ってよい手間（hostCost）。約 2,900 文字にあたる。
+const MAX_HOST_COST = 50_000_000;
 
 export class RewriteGrowthError extends Error {
   constructor() {
@@ -82,18 +115,16 @@ function hostCost(host: string): number {
 }
 
 // .. で前に戻る URL の解析は、長さの 2 乗の時間がかかる。基点の後ろから戻る分も数える。
-// パスを持たない URL（data: や javascript: の直後が / でないもの）は、.. を解釈しない。
 function dotCost(url: string, base: string): number {
-  const opaque =
-    /^[\0- ]*(?!(?:https?|wss?|ftp|file):)[a-z][a-z0-9+.-]*:(?!\/)/i.test(url);
-  return !opaque && /(?:\.|%2e){2}/i.test(url)
+  return !isOpaque(url) && /(?:\.|%2e){2}/i.test(url)
     ? (url.length * (url.length + base.length)) / 240
     : 0;
 }
 
-// 1 つの URL の解決にかかる手間の見積もり。タブと改行は、URL の解析で無視される。
+// CSS ファイルの 1 つの URL の解決にかかる手間の見積もり。長すぎる URL は解析しない。
 function resolveCost(href: string, base: string): number {
-  const url = href.replace(/[\t\n\r]/g, "");
+  if (isTooLong(href)) return 0;
+  const url = withoutTabs(href);
   return hostCost(hostPart(url)) + dotCost(url, base);
 }
 
@@ -106,6 +137,7 @@ function spendGrowth(before: string, after: string): string {
 function browseUrl(href: string, base: string): string {
   const resolved = resolveHttp(href, base);
   if (resolved === null) return href;
+  if (resolved === INVALID_URL) return spendGrowth(href, INVALID_URL);
   // パス反映ナビ形式（/browse/<scheme>/<host>/<path>）。閲覧ページの location が
   // ターゲットを反映し、SPA が location を読んで再構築するリンクが proxy 専用
   // パラメータ（url=）で汚染されないようにする（#115）。
@@ -145,6 +177,7 @@ const TEMPLATE_PLACEHOLDER = /\{\{|\$\{|<%/;
 function assetUrl(href: string, base: string): string {
   const resolved = resolveHttp(href, base);
   if (resolved === null) return href;
+  if (resolved === INVALID_URL) return spendGrowth(href, INVALID_URL);
   // パス反映形式（/api/proxy/<scheme>/<host>/<path>）。ランタイム相対 import が
   // ブラウザ上で正しく解決されるようにする（#100）。
   // 仕様: docs/spec/features/proxy.md §プロキシ URL スキーム（パス反映）
@@ -653,7 +686,9 @@ function rewriteElements(
   const bases = withAttribute("base", "href");
   const firstBaseHref = bases[0]?.getAttribute("href");
   if (firstBaseHref) {
-    effectiveBase = resolveHttp(firstBaseHref, baseUrl) ?? baseUrl;
+    const resolved = resolveHttp(firstBaseHref, baseUrl);
+    // 長すぎる基点は、無いものとして扱う。
+    if (resolved && resolved !== INVALID_URL) effectiveBase = resolved;
   }
   bases.forEach((el) => {
     el.removeAttribute("href");
