@@ -277,8 +277,16 @@ export interface ProxyRequestOptions {
   body?: BodyInit | ReadableStream | null;
   /** 転送する追加リクエストヘッダー（例: Content-Type）。既定ヘッダーへ上書き結合する。 */
   headers?: Record<string, string>;
-  /** 別の origin への転送を追わず、転送先を ProxyFetchResult.redirect で返す（分離モード・#156）。 */
-  stopAtCrossOrigin?: boolean;
+  /**
+   * 転送元と転送先の URL を受け、追わないなら true を返す。転送先は ProxyFetchResult.redirect で返す。
+   * 未指定なら、すべて追う。
+   */
+  stopAtRedirect?: (from: string, to: string) => boolean;
+  /**
+   * 転送を追うたびに呼ぶ。転送の応答（from）の Set-Cookie を保存し、次の要求（to）に付ける Cookie を
+   * 返す。未指定なら保存せず、同じ origin への転送にだけ、最初の Cookie を付け続ける。
+   */
+  redirectCookies?: (from: string, response: Headers, to: string) => string;
 }
 
 // fetch の RequestInit は型定義上 duplex を持たないため拡張する
@@ -402,6 +410,17 @@ export function stripCredentialHeaders(
     result[name] = value;
   }
   return result;
+}
+
+// Cookie ヘッダーを差し替えた新しいオブジェクトを返す。空文字なら付けない（純粋関数）。
+function withCookie(
+  headers: Record<string, string>,
+  cookie: string
+): Record<string, string> {
+  const rest = Object.entries(headers).filter(
+    ([name]) => name.toLowerCase() !== "cookie"
+  );
+  return Object.fromEntries(cookie ? [...rest, ["cookie", cookie]] : rest);
 }
 
 // リダイレクト追従時の次ホップのメソッドとボディ送出可否を決める（純粋関数）。
@@ -535,7 +554,7 @@ export interface ProxyFetchResult {
   /** リダイレクト追従後の最終 URL（rewrite の baseUrl に用いる。#42）。 */
   finalUrl: string;
   /**
-   * stopAtCrossOrigin で追従を止めたときの転送先。response はその 3xx 応答で、status は
+   * stopAtRedirect で追従を止めたときの転送先。response はその 3xx 応答で、status は
    * ブラウザに同じ転送をさせるためのもの。
    */
   redirect?: { url: string; status: number };
@@ -619,9 +638,8 @@ export async function proxyFetch(
 
     // http(s) 以外は、下の追従に任せて宛先検査で拒否する。
     if (
-      options?.stopAtCrossOrigin &&
       /^https?:/.test(nextUrl) &&
-      !sameOrigin(currentUrl, nextUrl)
+      options?.stopAtRedirect?.(currentUrl, nextUrl)
     ) {
       const status = handoverRedirectStatus(res.status, originalMethod, method);
       return {
@@ -631,9 +649,14 @@ export async function proxyFetch(
       };
     }
 
-    // 別オリジンへ追従する場合は認証情報を落とす（漏えい防止）。
+    // 別オリジンへ追従する場合は認証情報を落とす（漏えい防止）。元の origin へ戻っても付け直さない。
     if (!sameOrigin(url, nextUrl)) {
       headers = stripCredentialHeaders(headers);
+    }
+    // Cookie は、転送先の origin の分に差し替える。
+    if (options?.redirectCookies) {
+      const cookie = options.redirectCookies(currentUrl, res.headers, nextUrl);
+      headers = withCookie(headers, cookie);
     }
 
     // 次ホップのメソッド・ボディを決める。降格時はボディと duplex を捨てる。

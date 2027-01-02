@@ -244,6 +244,7 @@ describe("Authorization の付与", () => {
       for (const navigation of navigations) {
         onRequest({
           url: () => navigation,
+          redirectedFrom: () => null,
           isNavigationRequest: () => true,
           frame: () => mainFrame,
         });
@@ -295,3 +296,28 @@ describe("Authorization の付与", () => {
     expect(sent.map((s) => s.method)).toEqual(["Network.setCookies"]);
   });
 });
+
+const redirectedRequest = { redirectedFrom: () => ({}) };
+test.each([
+  ["本文の転送", [redirectedRequest], true],
+  ["本文の転送の後に、JS で移動", [redirectedRequest, {}], true],
+  ["転送なし", [{}], false],
+  ["iframe の転送", [{ ...redirectedRequest, frame: () => ({}) }], false],
+])(
+  "読み込みが時間切れでも、転送の有無を返す（%s）",
+  async (_, requests, expected) => {
+    onGoto = () => {
+      for (const over of requests) {
+        onRequest({
+          url: () => TARGET,
+          isNavigationRequest: () => true,
+          frame: () => mainFrame,
+          redirectedFrom: () => null,
+          ...over,
+        });
+      }
+      throw new Error("Timeout");
+    };
+    expect((await browserFetch(TARGET)).redirected).toBe(expected);
+  }
+);

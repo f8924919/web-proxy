@@ -420,8 +420,9 @@ async function installSsrfGuard(context: BrowserContext): Promise<void> {
 }
 
 // ページが本文（メインフレーム）として開こうとした URL を記録する。転送の各ホップも含む。
-function recordNavigations(page: Page): string[] {
-  const urls: string[] = [];
+// 時間切れでは page.goto の応答を得られないので、転送の有無もここで見る。
+function recordNavigations(page: Page) {
+  const navigations = { urls: [] as string[], redirected: false };
   page.on("request", (request) => {
     if (!request.isNavigationRequest()) return;
     try {
@@ -429,9 +430,10 @@ function recordNavigations(page: Page): string[] {
     } catch {
       // どのフレームか分からない要求は、除外せずに検査へ回す。
     }
-    urls.push(request.url());
+    navigations.urls.push(request.url());
+    navigations.redirected ||= request.redirectedFrom() !== null;
   });
-  return urls;
+  return navigations;
 }
 
 // 開いた URL のどれかが遮断対象なら SsrfBlockedError を throw する。自前 Chromium では接続は
@@ -535,6 +537,8 @@ export interface BrowserFetchResult extends ProxyFetchResult {
   removedCookies?: Pick<BrowserCookie, "name" | "value" | "domain">[];
   /** options.cookies のうち、変わらずに最終ページのホストへ送られるもの（Set-Cookie 形式）。 */
   unchangedCookies?: string[];
+  /** 本文の読み込みが、中継先の 3xx で転送されたか。JS が URL を書き換えただけなら false。 */
+  redirected?: boolean;
 }
 
 // ブラウザバック中継本体。proxyFetch と同じ {response, finalUrl} を返す。
@@ -565,7 +569,7 @@ export async function browserFetch(
       const cdp = await context.newCDPSession(page);
       installed = await installCookies(cdp, context, url, cookies);
       if (authorization) {
-        await attachAuthorization(cdp, url, authorization, navigations);
+        await attachAuthorization(cdp, url, authorization, navigations.urls);
       }
     }
     let result: BrowserFetchResult;
@@ -573,7 +577,7 @@ export async function browserFetch(
       result = await capturePage(page, context, url, installed);
     } catch (err) {
       // 遷移と重なると本文の取得が例外になる。遮断が理由なら、そちらを伝える。
-      await assertNavigationsAllowed([...navigations, page.url()]).catch(
+      await assertNavigationsAllowed([...navigations.urls, page.url()]).catch(
         (blocked: unknown) => {
           if (blocked instanceof SsrfBlockedError) throw blocked;
         }
@@ -582,11 +586,11 @@ export async function browserFetch(
     }
     // 本文を取った後に検査する。goto の後の遷移（JS・meta refresh）は、取得の直前まで起きうる。
     await assertNavigationsAllowed([
-      ...navigations,
+      ...navigations.urls,
       result.finalUrl,
       page.url(),
     ]);
-    return result;
+    return { ...result, redirected: navigations.redirected };
   } finally {
     await context?.close().catch(() => {});
     releaseSlot();

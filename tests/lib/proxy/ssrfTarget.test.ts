@@ -70,6 +70,7 @@ const mockBrowser = () => ({
         onRequest({
           url: () => url,
           isNavigationRequest: () => options.navigation ?? true,
+          redirectedFrom: () => null,
           frame: () => {
             if (options.frame === "throws") throw new Error("no frame");
             return options.frame ?? mainFrame;
@@ -107,6 +108,7 @@ jest.mock("playwright", () => ({
 import http from "node:http";
 import {
   proxyFetch,
+  sameOrigin,
   SsrfBlockedError,
   TargetNotAllowedError,
 } from "@/lib/proxy/fetch";
@@ -233,10 +235,12 @@ describe("proxyFetch の宛先の検査（#374）", () => {
   });
 
   // 分離モード（#156）。別の origin の内容を、転送元のサブドメインで出さないための停止。
-  describe("stopAtCrossOrigin", () => {
+  describe("stopAtRedirect", () => {
     const reply = (status: number, location: string) =>
       new Response(null, { status, headers: { location } });
-    const stop = { stopAtCrossOrigin: true };
+    const stop = {
+      stopAtRedirect: (from: string, to: string) => !sameOrigin(from, to),
+    };
 
     test.each([
       [301, 302],

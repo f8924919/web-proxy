@@ -6,9 +6,14 @@ import {
   BodyTooLargeError,
   readTextWithLimit,
   maxBufferBytesFromEnv,
+  sameOrigin,
   type ProxyFetchResult,
 } from "@/lib/proxy/fetch";
-import { browserFetch, cookieBelongsToHost } from "@/lib/proxy/browserFetch";
+import {
+  browserFetch,
+  cookieBelongsToHost,
+  type BrowserFetchResult,
+} from "@/lib/proxy/browserFetch";
 import {
   autoPromoteEnabledFromEnv,
   promotionGuard,
@@ -23,6 +28,7 @@ import { sanitizeHeaders, htmlUiHeaders } from "@/lib/proxy/headers";
 import {
   cookieJar,
   buildSessionCookie,
+  redirectCookies,
   resolveSession,
   setCookiesFromHeaders,
   type SessionRef,
@@ -38,7 +44,7 @@ import {
   homeUrl,
   type IsolationConfig,
 } from "@/lib/proxy/isolation";
-import { buildBrowsePath } from "@/lib/proxy/browsePath";
+import { buildBrowsePath, survivesNavigation } from "@/lib/proxy/browsePath";
 import { isNullBodyStatus } from "@/lib/proxy/response";
 import { pageRateLimiter } from "@/lib/proxy/rateLimit";
 import { isAllowedTarget, allowedPortsFromEnv } from "@/lib/proxy/targetPolicy";
@@ -76,7 +82,7 @@ async function fetchViaBrowser(
   url: string,
   fetchOptions: Parameters<typeof proxyFetch>[1],
   session: SessionRef | undefined
-): Promise<ProxyFetchResult> {
+): Promise<Omit<BrowserFetchResult, "removedCookies" | "unchangedCookies">> {
   const { origin } = new URL(url);
   const {
     removedCookies = [],
@@ -154,12 +160,16 @@ function isolationConfigErrorResponse(err: unknown): Response {
   return htmlResponse("プロキシの設定に誤りがあります。", 500);
 }
 
-// 要求のセッションと、中継先へ送る jar の Cookie を決める（#151 Phase 1）。分離モードでは、
+// 要求のセッションと、中継先へ送る jar の Cookie、転送を追うときの Cookie の扱いを決める（#151 Phase 1）。分離モードでは、
 // ほかのサブドメインからの要求に jar を使わない。保存もしないときは session を返さない（#156）。
 export function browseSession(
   req: NextRequest,
   targetOrigin: string
-): { session: SessionRef | undefined; jarCookie: string } {
+): {
+  session: SessionRef | undefined;
+  jarCookie: string;
+  redirectCookies?: ReturnType<typeof redirectCookies>;
+} {
   const isolated = isolationConfigFromEnv() !== null;
   const access = isolated
     ? cookieAccess(req.method, req.headers)
@@ -171,6 +181,7 @@ export function browseSession(
     jarCookie: access.send
       ? cookieJar.cookieHeader(session.id, targetOrigin)
       : "",
+    redirectCookies: redirectCookies(session.id, access),
   };
 }
 
@@ -300,9 +311,10 @@ async function promoteToBrowser(
   finalUrl: string;
   outHeaders: Headers;
   html: string;
+  redirected?: boolean;
 } | null> {
   try {
-    const { response, finalUrl } = await fetchViaBrowser(
+    const { response, finalUrl, redirected } = await fetchViaBrowser(
       href,
       fetchOptions,
       session
@@ -315,7 +327,7 @@ async function promoteToBrowser(
     const outHeaders = pageHeaders(response.headers, finalUrl, session);
     const html = await readTextWithLimit(response, maxBytes);
     // ここまで成功して初めて呼び出し側へ返す（＝差し替えられる）。
-    return { res: response, finalUrl, outHeaders, html };
+    return { res: response, finalUrl, outHeaders, html, redirected };
   } catch (err) {
     // 昇格は best-effort。失敗時は初回の中継ティア応答をそのまま使う（全損にしない）。
     logError("[proxy/auto-promote]", err);
@@ -330,7 +342,7 @@ async function fetchTarget(
   fetchOptions: Parameters<typeof proxyFetch>[1],
   useBrowser: boolean,
   session: SessionRef | undefined
-): Promise<ProxyFetchResult> {
+): Promise<ProxyFetchResult & Pick<BrowserFetchResult, "redirected">> {
   if (!useBrowser) return proxyFetch(url, fetchOptions);
   try {
     return await fetchViaBrowser(url, fetchOptions, session);
@@ -376,18 +388,26 @@ export async function relayBrowse(
   }
 
   try {
-    // 分離モードでは、別の origin の内容をこのサブドメインで出さない（#156）。上流がほかの origin へ
-    // 転送したら、サーバーで追わずにブラウザを割り当て先のサブドメインへ送る。
+    // 転送はサーバーで追わず、ブラウザに渡す。Cookie の選択と、ページ内の通信の宛先は、どれも閲覧
+    // ページの URL から決まるため、URL と内容がずれると、転送前のサイトへ届く。ブラウザを経由すると
+    // 変わってしまう URL だけは、サーバーが追う。分離モードでは、別の origin の内容をこのサブドメインで
+    // 出さないため（#156）に渡し、同じ origin の中は追う。
     const isolated = isolationConfigFromEnv() !== null;
-    if (isolated) fetchOptions = { ...fetchOptions, stopAtCrossOrigin: true };
+    fetchOptions = {
+      ...fetchOptions,
+      stopAtRedirect: (from, to) =>
+        isolated ? !sameOrigin(from, to) : survivesNavigation(to),
+    };
     let res: Response;
     let finalUrl: string;
     let redirect: ProxyFetchResult["redirect"];
+    let redirected: boolean | undefined;
     try {
       ({
         response: res,
         finalUrl,
         redirect,
+        redirected,
       } = await fetchTarget(parsed.href, fetchOptions, useBrowser, session));
     } catch (err) {
       if (err instanceof SsrfBlockedError) {
@@ -418,10 +438,17 @@ export async function relayBrowse(
       await res.body?.cancel().catch(() => {});
       return browseRedirect(redirect.url, redirect.status, session);
     }
-    // ブラウザティアは転送もページ内の遷移も自分で追うため、最終 URL で判定する。
-    const leftOrigin = (url: string) =>
-      isolated && new URL(url).origin !== parsed.origin;
-    if (leftOrigin(finalUrl)) return browseRedirect(finalUrl, 302, session);
+    // ブラウザティアは転送もページ内の移動も自分で追うため、最終 URL で判定する。同じ origin の中の
+    // 移動は、中継先が転送したときだけ渡す。SPA が URL を書き換えただけなら、取り直すと遅くなる。
+    const movedTo = (url: string, redirected?: boolean) => {
+      if (isolated) return !sameOrigin(url, parsed.href);
+      if (!survivesNavigation(url)) return false;
+      const moved = redirected && url.split("#")[0] !== parsed.href;
+      return moved || !sameOrigin(url, parsed.href);
+    };
+    if (movedTo(finalUrl, redirected)) {
+      return browseRedirect(finalUrl, 302, session);
+    }
     let outHeaders = pageHeaders(res.headers, finalUrl, session);
 
     try {
@@ -463,7 +490,7 @@ export async function relayBrowse(
         // null を返し、中継ティアの応答一式がそのまま使われる（混在させない。#253）。
         if (promoted) {
           ({ res, finalUrl, outHeaders, html } = promoted);
-          if (leftOrigin(finalUrl)) {
+          if (movedTo(finalUrl, promoted.redirected)) {
             return browseRedirect(finalUrl, 302, session);
           }
         }

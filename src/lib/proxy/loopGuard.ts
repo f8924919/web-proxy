@@ -8,7 +8,7 @@ const DEFAULT_WINDOW_MS = 10_000;
 const DEFAULT_MAX_NAVIGATIONS = 6;
 
 export class NavigationLoopGuard {
-  // Map<`${ip}\n${host}${pathname}`, タイムスタンプ配列（直近 windowMs 分）>
+  // Map<`${ip}\n${origin}${pathname}`, タイムスタンプ配列（直近 windowMs 分）>
   private store = new Map<string, number[]>();
   // 前回 eviction を実行した時刻。毎リクエストの全走査を避け windowMs ごとに間引く。
   private lastEviction = 0;
@@ -19,13 +19,14 @@ export class NavigationLoopGuard {
   ) {}
 
   // 今回の遷移を記録し、同一キーへの遷移がウィンドウ内で閾値を超えたら true（ループ）を返す。
-  // キーはクエリを無視した host+path 単位（sei 等が毎回変わってもループを同一視するため）。
+  // キーはクエリを無視した origin+path 単位（sei 等が毎回変わってもループを同一視するため）。
+  // http から https への転送は 1 回の遷移なので、スキームが違えば分ける。
   check(ip: string, target: URL): boolean {
     const now = Date.now();
     const cutoff = now - this.windowMs;
     this.evictExpired(cutoff, now);
 
-    const key = `${ip}\n${target.host}${target.pathname}`;
+    const key = `${ip}\n${target.origin}${target.pathname}`;
     const timestamps = (this.store.get(key) ?? []).filter((t) => t > cutoff);
     timestamps.push(now);
     this.store.set(key, timestamps);

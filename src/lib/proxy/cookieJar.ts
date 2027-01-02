@@ -325,6 +325,20 @@ export class CookieJar {
 // 共有インスタンス（rateLimit.ts 等のシングルトン公開に倣う）。
 export const cookieJar = new CookieJar();
 
+// proxyFetch の redirectCookies に渡す関数を作る。Cookie は、応答した origin にだけ保存し、次の要求の
+// origin の分だけを返す。send / store は、この要求で jar を使ってよい範囲（isolation.ts の cookieAccess）。
+export function redirectCookies(
+  sessionId: string,
+  { send, store }: { send: boolean; store: boolean }
+): (from: string, response: Headers, to: string) => string {
+  return (from, response, to) => {
+    if (store) {
+      cookieJar.store(sessionId, from, setCookiesFromHeaders(response));
+    }
+    return send ? cookieJar.cookieHeader(sessionId, new URL(to).origin) : "";
+  };
+}
+
 // undici / Web 標準の Headers から Set-Cookie 群を取り出すユーティリティ。
 // getSetCookie() を持たない実装では空配列を返す（fetch のレスポンスは undici のため通常持つ）。
 export function setCookiesFromHeaders(headers: Headers): string[] {

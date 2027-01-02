@@ -16,6 +16,22 @@ export function buildBrowsePath(absoluteUrl: string, basePath: string): string {
   return `${basePath}${MARKER}${scheme}/${u.host}${u.pathname}${u.search}${u.hash}`;
 }
 
+// ブラウザを経由しても、同じ URL のまま届くか。Next.js は、ルートより前に、パスの // を / に
+// まとめ（308）、UTF-8 として読めない %XX を 500 にし、クエリのものは置換文字にする。長い URL は、
+// Node やリバースプロキシがヘッダーの大きさの上限で断る。
+const MAX_NAVIGABLE_CHARS = 8 * 1024;
+export function survivesNavigation(absoluteUrl: string): boolean {
+  if (absoluteUrl.length > MAX_NAVIGABLE_CHARS) return false;
+  const { pathname, search } = new URL(absoluteUrl);
+  if (pathname.includes("//")) return false;
+  try {
+    decodeURIComponent(pathname + search);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // /browse/<scheme>/<host>/<path> 形式の pathname（と search）からターゲット絶対 URL を
 // 復元する。復元不能（マーカー無し・host 欠落・非対応スキーム・不正 URL）は null。
 // percent-encoding を保つため、デコード済みの catch-all params ではなく生の pathname を渡すこと。

@@ -26,7 +26,7 @@ describe("NavigationLoopGuard", () => {
     expect(guard.check("1.2.3.4", target)).toBe(true);
   });
 
-  test("クエリが毎回変わっても host+path が同じならループ検出（sei 差分）", () => {
+  test("クエリが毎回変わっても origin+path が同じならループ検出（sei 差分）", () => {
     const guard = new NavigationLoopGuard(6, 10_000);
     let last = false;
     for (let i = 0; i < 7; i++) {
@@ -41,6 +41,7 @@ describe("NavigationLoopGuard", () => {
   test.each([
     ["host が異なる", "https://www.bing.com/search?q=x"],
     ["path が異なる", "https://www.google.com/maps?q=x"],
+    ["スキームが異なる", "http://www.google.com/search?q=x"],
   ])("%s 場合は別キーとして扱いループ検出しない", (_label, otherUrl) => {
     const guard = new NavigationLoopGuard(6, 10_000);
     const base = new URL("https://www.google.com/search?q=x");
