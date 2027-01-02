@@ -658,7 +658,9 @@ interface RbiBackend {
 
 `url(...)` の正規表現（`CSS_URL`）は、中継先の CSS という信頼できない入力に当てる。同じ文字列を複数の選択肢で読める形にすると、閉じない `url(` に 16 進エスケープを並べるだけで処理時間が指数的に増え、サーバーが止まる。1 文字ずつの選択の繰り返しも、数 MB の `data:` URL でスタックがあふれる。変えるときは `rewrite.test.ts` の「固まらない」の試験に、その書き方を足す。
 
-`rewriteCss` は fetch した `text/css`（`relayAsset`。増える文字数の上限を付けた `rewriteCssFile` から呼ぶ）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
+CSS ファイルの中継は応答を返すスレッドで動くので、`rewriteCssFile` は、増える文字数のほかに URL の解決の手間も数える（`spendCost`）。時間ではなく見積もりで数えるのは、サーバーの混み具合で結果が変わらないようにするため。見積もりは、エスケープを戻すなどの処理をする前に渡す。`URL` の解析は参照ごとに基点も読み直すので、その分も数に入れる。`String.replace` は一致をすべて集めてから関数を呼び、途中で打ち切っても時間が減らないため、1 つずつ置き換える（`replaceEach`）。
+
+`rewriteCss` は fetch した `text/css`（`relayAsset`。上限を付けた `rewriteCssFile` から呼ぶ）に加え、`rewriteHtml` がインライン `<style>` 要素のテキストにも適用する（#185）。未書き換えだと絶対 / プロトコル相対の `url()` が初回ロードの SW ギャップ中に素の URL へ直接ロード＝離脱する（実測: en.wikipedia.org の外部リンクアイコン）。テキストの差し替えは `node-html-parser` のテキストノード置換で行い、CSS 中の `<` 等を HTML として再解釈させない。`style` 属性にも `rewriteCss` を適用する（#391）。`node-html-parser` の `setAttribute` は `&` をエスケープしないため、先に `&amp;` へ直して、クエリの `&copy` などが文字実体参照として読まれるのを防ぐ。CSSOM 動的操作は対象外（[機能仕様 §CSS URL 書き換え](../spec/features/proxy.md#css-url-書き換え)の既知の制限）。
 
 ### アドレスバー注入
 

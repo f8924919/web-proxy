@@ -17,11 +17,20 @@ function resolveHttp(href: string, base: string): string | null {
 const MAX_GROWTH_CHARS = 16 * 1024 * 1024;
 // CSS ファイルは応答を返すスレッドで書き換えるので、小さくする。
 const MAX_CSS_GROWTH_CHARS = 1024 * 1024;
+// 1 つの CSS ファイルで URL の解決に使ってよい手間（rewriteCss の spendCost の合計）。
+const MAX_CSS_COST = 50_000_000;
 
 export class RewriteGrowthError extends Error {
   constructor() {
     super("rewritten output grew too much");
     this.name = "RewriteGrowthError";
+  }
+}
+
+export class RewriteCostError extends Error {
+  constructor() {
+    super("too much work to rewrite URLs");
+    this.name = "RewriteCostError";
   }
 }
 
@@ -43,6 +52,27 @@ function withGrowthLimit(max: number, rewrite: () => string): string {
   } finally {
     growthLeft = Infinity;
   }
+}
+
+// URL のホストになり得る部分（ユーザー情報を含む）。スキームか // の後ろから、次の区切りまで。
+// URL の解析と同じく、タブと改行を無視し、\ を / とみなす。相対参照なら空文字。
+function hostPart(href: string): string {
+  const url = href.replace(/[\t\n\r]/g, "");
+  const host =
+    /^[\0- ]*(?:[a-z][a-z0-9+.-]*:[/\\]*|[/\\]{2,})([^/\\?#]*)/i.exec(url);
+  return host ? host[1] : "";
+}
+
+// エスケープと、URL の解析で無視されるタブと改行は、1 つずつ取り除くので、重く数える。
+function textCost(raw: string): number {
+  return (/[\\\t\n\r]/.test(raw) ? 50 : 10) * raw.length;
+}
+
+// 変換の要るホスト（国際化ドメイン名、% を含むもの）と、ユーザー情報は、重く数える。
+function hostCost(host: string): number {
+  return /[^\0-\x7f]|[%@]|xn--/i.test(host)
+    ? 100 * host.length + 6 * host.length ** 2
+    : 0;
 }
 
 function spendGrowth(before: string, after: string): string {
@@ -832,30 +862,62 @@ function unescapeCss(value: string): string {
   );
 }
 
-// 中継する CSS ファイルの書き換え。増えすぎたら RewriteGrowthError を投げる。
+// 中継する CSS ファイルの書き換え。増えすぎたら RewriteGrowthError、手間がかかりすぎたら
+// RewriteCostError を投げる。
 export function rewriteCssFile(css: string, baseUrl: string): string {
-  return withGrowthLimit(MAX_CSS_GROWTH_CHARS, () => rewriteCss(css, baseUrl));
+  let costLeft = MAX_CSS_COST;
+  const spendCost = (cost: number) => {
+    costLeft -= cost;
+    if (costLeft < 0) throw new RewriteCostError();
+  };
+  return withGrowthLimit(MAX_CSS_GROWTH_CHARS, () =>
+    rewriteCss(css, baseUrl, undefined, spendCost)
+  );
 }
 
+// replace() は、一致をすべて集めてから関数を呼ぶ。途中で打ち切れるように、1 つずつ置き換える。
+function replaceEach(
+  text: string,
+  pattern: RegExp,
+  replacer: (match: RegExpExecArray) => string
+): string {
+  let out = "";
+  let pos = 0;
+  for (const match of text.matchAll(pattern)) {
+    out += text.slice(pos, match.index) + replacer(match);
+    pos = match.index + match[0].length;
+  }
+  return out + text.slice(pos);
+}
+
+// spendCost には、手間をかける前に、その見積もりを渡す（超えたら例外で打ち切るため）。
 // skip に当たる url() は元の記述のまま残す（HTML の属性に書かれた JS のひな形など）。
 export function rewriteCss(
   css: string,
   baseUrl: string,
-  skip?: RegExp
+  skip?: RegExp,
+  spendCost?: (cost: number) => void
 ): string {
-  return css
-    .replace(CSS_URL, (whole, dq?: string, sq?: string, bare?: string) => {
-      const raw = dq ?? sq ?? bare ?? "";
-      // data: は数 MB になり得るので、ほかの処理をする前に返す。
-      if (/^\s*data:/i.test(raw) || skip?.test(raw)) return whole;
-      const href = unescapeCss(raw).trim();
-      // #id はページ内の SVG（塗り・フィルター等）への参照で、URL に変えると効かなくなる。
-      if (!href || !isFetchedUrl(href, baseUrl)) return whole;
-      // クエリとフラグメントの \ は URL の正規化で残る。CSS の文字列を閉じ損ねないよう戻す。
-      return `url("${assetUrl(href, baseUrl).replace(/["\\]/g, "\\$&")}")`;
-    })
-    .replace(/@import\s+(['"])([^'"]+)\1/g, (_, q, href) => {
-      void q;
-      return `@import "${assetUrl(href, baseUrl)}"`;
-    });
+  // 解決のたびに基点も読み直される（1 つの参照で 2 回以上）ので、参照ごとに基点の分も数える。
+  const perReference = spendCost
+    ? 1000 + 3 * baseUrl.length + hostCost(hostPart(baseUrl))
+    : 0;
+  const urls = replaceEach(css, CSS_URL, ([whole, dq, sq, bare]) => {
+    const raw = dq ?? sq ?? bare ?? "";
+    spendCost?.(perReference);
+    // data: は数 MB になり得るので、ほかの処理をする前に返す。
+    if (/^\s*data:/i.test(raw) || skip?.test(raw)) return whole;
+    spendCost?.(textCost(raw));
+    const href = unescapeCss(raw).trim();
+    // #id はページ内の SVG（塗り・フィルター等）への参照で、URL に変えると効かなくなる。
+    spendCost?.(hostCost(hostPart(href)));
+    if (!href || !isFetchedUrl(href, baseUrl)) return whole;
+    // クエリとフラグメントの \ は URL の正規化で残る。CSS の文字列を閉じ損ねないよう戻す。
+    return `url("${assetUrl(href, baseUrl).replace(/["\\]/g, "\\$&")}")`;
+  });
+  return replaceEach(urls, /@import\s+(['"])([^'"]+)\1/g, ([, , href]) => {
+    spendCost?.(perReference + textCost(href));
+    spendCost?.(hostCost(hostPart(href)));
+    return `@import "${assetUrl(href, baseUrl)}"`;
+  });
 }

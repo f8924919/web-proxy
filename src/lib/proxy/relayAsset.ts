@@ -213,7 +213,7 @@ export async function relayAsset(
         // サイズ上限を課す（超過は BodyTooLargeError → 413。#134）。
         const css = await readTextWithLimit(res, maxBufferBytesFromEnv());
         // baseUrl はリダイレクト追従後の最終 URL を用いる（#42）。
-        // 増えすぎた CSS は例外になり、下の catch で 502 にする。
+        // 増えすぎる CSS と、手間のかかりすぎる CSS は例外になり、下の catch で 502 にする。
         const rewritten = rewriteCssFile(css, finalUrl);
         outHeaders.set("Content-Type", "text/css; charset=utf-8");
         return new Response(rewritten, {
