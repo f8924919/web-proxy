@@ -362,7 +362,10 @@ describe("別の origin の内容を A のサブドメインで出さない", ()
       })
     );
     const res = await browseGet(request(hostOf(A), PATH));
-    expect(mockProxyFetch.mock.calls[0][1]?.stopAtCrossOrigin).toBe(true);
+    const stop = mockProxyFetch.mock.calls[0][1]?.stopAtRedirect;
+    expect(stop?.(`${A}/go`, `${B}/landing`)).toBe(true);
+    expect(stop?.(`${A}/go`, `${B}//landing`)).toBe(true);
+    expect(stop?.(`${A}/go`, `${A}/landing`)).toBe(false);
     expect(res.status).toBe(303);
     expect(res.headers.get("location")).toBe(DEST);
 
@@ -497,9 +500,6 @@ describe("分離モードを切ったとき（従来の動作）", () => {
       request("localhost:3000", "/browse/https/b.example/", {})
     );
     expect(res.status).toBe(200);
-    expect(mockProxyFetch.mock.calls[0][1]).not.toHaveProperty(
-      "stopAtCrossOrigin"
-    );
     expect(Object.fromEntries(res.headers)).toEqual({
       "access-control-allow-origin": "*",
       "cache-control": "public, max-age=60",

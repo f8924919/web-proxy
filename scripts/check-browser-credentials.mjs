@@ -312,7 +312,8 @@ async function child(mode) {
       const away = seen(`${X}/final?${p}`);
       check(
         `cookies after ${p}`,
-        r.status === 200 &&
+        // 別の URL に着いたら、内容は返さず、そこへ転送する。
+        r.status === (p === "/logout" ? 200 : 302) &&
           r.jar() === (p === "/js-away" ? "SESS=secret; keep=1" : "keep=1") &&
           creds(away).length === 0 &&
           (p === "/logout" ||
@@ -325,7 +326,7 @@ async function child(mode) {
         const back = seen(`${T}/final?round-trip`);
         check(
           "no Authorization after leaving the origin",
-          r.status === 200 && back.length > 0 && !back[0].authorization,
+          r.status === 302 && back.length > 0 && !back[0].authorization,
           back
         );
       }

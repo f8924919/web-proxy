@@ -18,6 +18,7 @@ import {
   cookieJar,
   resolveSession,
   buildSessionCookie,
+  redirectCookies,
   setCookiesFromHeaders,
 } from "@/lib/proxy/cookieJar";
 import {
@@ -122,15 +123,18 @@ export async function relayAsset(
       ? cookieAccess(req.method, req.headers)
       : { send: true, store: true };
     const session = resolveSession(req.headers);
-    const jarCookie = access.send
-      ? cookieJar.cookieHeader(session.id, parsed.origin)
-      : "";
     // GET/HEAD は既存の許可リスト（Cookie/Authorization）を維持。
     // 非 GET は拒否リスト方式で広めにヘッダーを転送し、ボディも転送する。
     const isBodyMethod = req.method !== "GET" && req.method !== "HEAD";
-    const headers = isBodyMethod
-      ? relayRequestHeaders(req.headers, parsed.origin, jarCookie)
-      : forwardableRequestHeaders(req.headers, parsed.origin, jarCookie);
+    // 再試行のたびに作る。1 回目の転送の途中で、Cookie が変わっていることがある。
+    const requestHeaders = () => {
+      const jarCookie = access.send
+        ? cookieJar.cookieHeader(session.id, parsed.origin)
+        : "";
+      return isBodyMethod
+        ? relayRequestHeaders(req.headers, parsed.origin, jarCookie)
+        : forwardableRequestHeaders(req.headers, parsed.origin, jarCookie);
+    };
 
     // 上流 429 のサーバー側リトライ（#166）。egress IP 集中で上流 CDN（例: Wikimedia の
     // Varnish）が短い Retry-After 付き 429 を返すと画像が欠けるため、GET/HEAD に限り
@@ -147,7 +151,8 @@ export async function relayAsset(
         ({ response: res, finalUrl } = await proxyFetch(parsed.href, {
           method: req.method,
           body: isBodyMethod ? req.body : undefined,
-          headers,
+          headers: requestHeaders(),
+          redirectCookies: redirectCookies(session.id, access),
         }));
       } catch (err) {
         if (err instanceof SsrfBlockedError) {

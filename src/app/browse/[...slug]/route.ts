@@ -33,7 +33,10 @@ export function GET(req: NextRequest) {
   if (guard) return guard;
 
   // 往路 Cookie は、セッション × ターゲット origin で jar から復元する（#151 Phase 1）。
-  const { session, jarCookie } = browseSession(req, parsed.origin);
+  const { session, jarCookie, redirectCookies } = browseSession(
+    req,
+    parsed.origin
+  );
 
   // allowlist 指定サイトはブラウザバック中継（browserFetch）へ昇格する（#69）。
   // allowlist 非該当でも、中継ティアの結果が崩れ/チャレンジなら自動昇格する（#70。GET のみ許可）。
@@ -42,6 +45,7 @@ export function GET(req: NextRequest) {
     parsed,
     {
       headers: forwardableRequestHeaders(req.headers, parsed.origin, jarCookie),
+      redirectCookies,
     },
     useBrowser,
     true,
@@ -66,7 +70,10 @@ export async function POST(req: NextRequest) {
   const guard = browseGuards(req, parsed);
   if (guard) return guard;
 
-  const { session, jarCookie } = browseSession(req, parsed.origin);
+  const { session, jarCookie, redirectCookies } = browseSession(
+    req,
+    parsed.origin
+  );
   const headers: Record<string, string> = forwardableRequestHeaders(
     req.headers,
     parsed.origin,
@@ -81,6 +88,7 @@ export async function POST(req: NextRequest) {
       method: "POST",
       body: req.body,
       headers,
+      redirectCookies,
     },
     false,
     false,

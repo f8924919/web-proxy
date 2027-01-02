@@ -73,7 +73,10 @@ export async function POST(req: NextRequest) {
 
   // Cookie / Authorization に加え、Content-Type を転送して
   // urlencoded / multipart の境界情報を維持する。Cookie は jar から復元する（#151 Phase 1）。
-  const { session, jarCookie } = browseSession(req, parsed.origin);
+  const { session, jarCookie, redirectCookies } = browseSession(
+    req,
+    parsed.origin
+  );
   const headers: Record<string, string> = forwardableRequestHeaders(
     req.headers,
     parsed.origin,
@@ -88,6 +91,7 @@ export async function POST(req: NextRequest) {
       method: "POST",
       body: req.body,
       headers,
+      redirectCookies,
     },
     false,
     false,

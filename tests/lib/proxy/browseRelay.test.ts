@@ -321,15 +321,13 @@ describe("自動ティア昇格の失敗時の巻き戻し（#253）", () => {
 
   test("昇格が成功したらブラウザティアの応答になる（正常系）", async () => {
     mockProxyFetch.mockResolvedValueOnce(relayResponse());
+    // 同じ origin の中の移動は、取り直さずに、移動した先の URL を基準に書き換える。
     mockBrowserFetch.mockResolvedValueOnce({
-      response: new Response(
-        '<html><body><a href="/next">n</a></body></html>',
-        {
-          status: BROWSER_STATUS,
-          headers: { "content-type": "text/html" },
-        }
-      ),
-      finalUrl: `https://${BROWSER_HOST}/page`,
+      response: new Response('<html><body><a href="next">n</a></body></html>', {
+        status: BROWSER_STATUS,
+        headers: { "content-type": "text/html" },
+      }),
+      finalUrl: `https://${RELAY_HOST}/browser/page`,
     });
 
     const res = await relayBrowse(
@@ -342,10 +340,64 @@ describe("自動ティア昇格の失敗時の巻き戻し（#253）", () => {
 
     expect(mockBrowserFetch).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(BROWSER_STATUS);
-    const body = await res.text();
-    expect(body).toContain(BROWSER_HOST);
-    expect(body).not.toContain(RELAY_HOST);
+    expect(await res.text()).toContain(`${RELAY_HOST}/browser/next`);
   });
+
+  test.each([
+    ["別の origin で終わった", `https://${BROWSER_HOST}/page`, false, 302],
+    ["転送されて、別の URL に着いた", `https://${RELAY_HOST}/ja/`, true, 302],
+    ["転送されて、同じ URL に戻った", `https://${RELAY_HOST}/p#x`, true, 200],
+    ["JS が URL を書き換えた", `https://${RELAY_HOST}/ja/`, false, 200],
+    [
+      "ブラウザを経由すると変わる URL に着いた",
+      `https://${BROWSER_HOST}/a//b`,
+      true,
+      200,
+    ],
+  ])("ブラウザティアで%s → %#", async (_, finalUrl, redirected, status) => {
+    mockBrowserFetch.mockResolvedValueOnce({
+      response: new Response("<p>x</p>", {
+        headers: { "content-type": "text/html" },
+      }),
+      finalUrl,
+      redirected,
+    });
+    const target = new URL(`https://${RELAY_HOST}/p`);
+    const res = await relayBrowse(target, undefined, true, false, nextIp());
+    expect(res.status).toBe(status);
+    expect(res.headers.get("location")).toBe(
+      status === 302 ? finalUrl.replace("https://", "/browse/https/") : null
+    );
+  });
+
+  test.each([
+    ["別の origin で終わった", `https://${BROWSER_HOST}/page`, false],
+    ["同じ origin の中で転送された", `https://${RELAY_HOST}/ja/`, true],
+  ])(
+    "昇格後に%sら、内容を捨ててブラウザを送る",
+    async (_, finalUrl, redirected) => {
+      mockProxyFetch.mockResolvedValueOnce(relayResponse());
+      mockBrowserFetch.mockResolvedValueOnce({
+        response: new Response("<p>x</p>", {
+          headers: { "content-type": "text/html" },
+        }),
+        finalUrl,
+        redirected,
+      });
+      const res = await relayBrowse(
+        nextTarget(),
+        undefined,
+        false,
+        true,
+        nextIp()
+      );
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe(
+        finalUrl.replace("https://", "/browse/https/")
+      );
+      expect(await res.text()).toBe("");
+    }
+  );
 
   test("巻き戻しても browserFetch で得た Cookie は jar に残る", async () => {
     // storeRelayCookies は本文読み取りより前に呼ぶ設計（巻き戻し対象外）。

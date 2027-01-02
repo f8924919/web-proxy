@@ -78,7 +78,7 @@ public/
 3b. isAllowedTarget(parsed, allowedPortsFromEnv()) → スキーム非 http(s)・許可外ポートなら 403
    （[機能仕様 §中継対象スキーム・ポートの制限](../spec/features/proxy.md#中継対象スキームポートの制限133)）
 3c. navigationLoopGuard.check(ip, url) → ループ検出なら静的案内ページ(200) を返して打ち切り
-   （host+path 単位の短時間連続遷移を検出。[機能仕様 §ナビゲーションループの検出](../spec/features/proxy.md#ナビゲーションループの検出enablejs-対策)）
+   （origin+path 単位の短時間連続遷移を検出。[機能仕様 §ナビゲーションループの検出](../spec/features/proxy.md#ナビゲーションループの検出enablejs-対策)）
 3d. relayBrowse 入口で relayConcurrencyLimiter.acquire(ip) → グローバル上限超過なら 503・IP 上限超過なら 429。
    取得したスロットはレスポンス構築後に finally で解放（[機能仕様 §同時接続数の制限](../spec/features/proxy.md#同時接続数の制限133)）
 4. ティア判定 shouldUseBrowser(url, browserTierConfigFromEnv()) で中継先を選ぶ
@@ -86,6 +86,7 @@ public/
    - ブラウザティア（allowlist 一致）: browserFetch(url, …)。失敗（SSRF 以外）は proxyFetch へフォールバック
      （[機能仕様 §ブラウザバック中継](../spec/features/proxy.md#ブラウザバック中継browser-backed-fetch)）
    → SSRF ブロックなら 403 / 到達不能なら 502
+   - 中継先が転送を返したら、Cookie を jar へ保存し、転送先の /browse/… への転送を返す（下記「リダイレクト追従」）
    - 受信リクエストの Cookie / Authorization を転送（[機能仕様 §認証情報の転送](../spec/features/proxy.md#認証情報の転送cookie--authorization)）
    - POST・/api/proxy は対象外で常に中継ティア
 4b. 自動ティア昇格（GET の text/html・allowlist 未昇格のみ）: autoPromoteEnabledFromEnv() が有効で
@@ -199,7 +200,14 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 ### リダイレクト追従（`redirect: "manual"` の自前ループ）
 
-`fetch` を `redirect: "manual"` で呼び、`3xx` + `Location` の間ループして追従する（最大 5 ホップ。超過は `TooManyRedirectsError`）。各ホップで以下を行う（検証ロジックは純粋関数に分離してテスト可能にする。[テスト方針](../testing/policy.md)）。
+ページ（`/browse`）は `stopAtRedirect` を渡し、追わずに `redirect`（転送先とステータス）を受け取ってブラウザへ渡す。`stopAtRedirect` は、転送元と転送先の URL から、追わないかを決める関数。通常モードでは、ブラウザを経由できる URL をすべて渡し、分離モードでは、別の origin への転送だけを渡す。Cookie の選択、`public/sw.js`・注入スクリプトの宛先、`Authorization` の判定（`Referer`）は、どれも閲覧ページの URL からターゲットを求める。サーバーで追うと、URL と内容がずれて、どれもが転送前のサイトを指す。
+
+- **採らなかった案**: サーバーで追い、注入スクリプトの `history.replaceState` で URL を直す案。要求は増えないが、Service Worker が見る `Client.url` は変わらないため、宛先のずれが残る。最終 URL へ転送し直す案は、最後のページを 2 回取得するため、一度しか表示されない内容を失う。
+- **ブラウザを経由できない URL**（`survivesNavigation`）: Next.js は、ルートより前に、パスの `//` を `/` にまとめる `308` を返し、UTF-8 として読めない `%XX` を `500` にする。転送先がこの形のときに渡すと、開けないか、転送が終わらない。サーバーが追えば、URL は変わらない。
+- **ブラウザティア**は、転送もページ内の移動も自分で追う。中継先の 3xx を経たか（`redirected`）は、本文の要求の `redirectedFrom()` で分かる。`page.goto` の応答では、時間切れのときに分からない。SPA が同じ origin の中で URL を書き換えただけのときは、取り直すと遅いので渡さず、ずれが残る。
+- **代償**: 1 段ごとに 1 往復増え、`/browse` のレート制限に数える。広告の iframe が多いページでは、上限に届きやすくなる。
+
+サーバーで追うときは、`fetch` を `redirect: "manual"` で呼び、`3xx` + `Location` の間ループする（最大 5 ホップ。超過は `TooManyRedirectsError`）。各ホップで以下を行う（検証ロジックは純粋関数に分離してテスト可能にする。[テスト方針](../testing/policy.md)）。
 
 | 純粋関数                                             | 役割                                                                |
 | ---------------------------------------------------- | ------------------------------------------------------------------- |
@@ -209,7 +217,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 | `stripCredentialHeaders(h)`                          | `Authorization` / `Cookie` をケース非依存で除去（別オリジン追従時） |
 | `nextRedirectMethod(status, method, replayableBody)` | 追従時のメソッド／ボディ送出可否を決定                              |
 
-- **認証情報の保護**: 追従先が**元リクエストと別オリジン**なら `stripCredentialHeaders` で `Authorization` / `Cookie` を落としてから次へ。
+- **認証情報の保護**: 追従先が**元リクエストと別オリジン**なら `stripCredentialHeaders` で `Authorization` / `Cookie` を落としてから次へ。Cookie は、`redirectCookies`（`cookieJar.ts`）が、途中の応答の分を保存し、追従先の origin の分を返すので、それに差し替える。`fetch.ts` から jar を直接使わないのは、realm レーンが `fetch.ts` をそのまま読むのと、jar を使ってよい範囲（`cookieAccess`）を呼び出し側が決めるため。
 - **SSRF 再チェック**: 毎ホップ `assertSsrfAllowed(url)`（後述 SSRF チェックを関数化したもの）を適用。追従先が内部 IP 等でも `SsrfBlockedError`、許可外のスキーム・ポートでも `TargetNotAllowedError`（どちらも 403）。
 - **メソッド / ボディ**: `301/302/303` は `GET`・ボディなしへ降格。`307/308` はメソッド保持だが、`ReadableStream` ボディ（再送不可）は安全側で `GET`・ボディなしに降格。
 - **タイムアウト**: 全ホップで 1 つの `AbortSignal.timeout(10_000)` を共有（合計 10 秒）。
@@ -1110,7 +1118,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 
 - **書き換えはサブドメインを知らない**: `rewrite.ts`・注入スクリプト・`public/sw.js` は、従来どおり `/browse/<scheme>/<host>/…` の相対パスを作る。別のサイトへの遷移は、いったん今のサブドメインに届き、`browseGuards` が正しいサブドメインへ `307` で送る。ラベルの計算と判定がサーバーの 1 か所で済み、書き換えの漏れが分離の穴にならない。代わりに、サイトをまたぐ遷移ごとに 1 往復増える。
 - **ラベルはハッシュ**: Issue の案は `base32url(origin)` だったが、DNS ラベルは 63 文字までで、39 バイトを超える origin が入らない。中継先はパスに載っているため、ラベルから戻せる必要が無い。割り当て方を変えても、古い URL は新しいサブドメインへ転送される（失うのは、ブラウザが origin ごとに持つ保存データだけ）。
-- **中継先の origin と 1 対 1 に保つ**: HTML を返すのは「`Host` のラベル = パスの中継先」かつ「応答の最終 URL が同じ origin」のときだけ。後者のために `proxyFetch` に `stopAtCrossOrigin` を渡し、`relayBrowse` は中継ティア・ブラウザティア・自動昇格後のそれぞれで最終 URL を見る。経路を足すときは、この 2 つを通すこと。
+- **中継先の origin と 1 対 1 に保つ**: HTML を返すのは「`Host` のラベル = パスの中継先」かつ「応答の最終 URL が同じ origin」のときだけ。後者のために `proxyFetch` に `stopAtRedirect` を渡し、`relayBrowse` は中継ティア・ブラウザティア・自動昇格後のそれぞれで最終 URL を見る。経路を足すときは、この 2 つを通すこと。
 - **素材は sandbox で守る**: `/api/proxy` は任意のサイトの内容を返すため、上の条件を課せない。文書として開かれたときに origin を持たせないことで守る。`text/javascript, text/html` のような値を Chromium は HTML として実行するため、JS の判定は値全体の一致で行う。JS を除くのは、CSP の仕様が sandbox つきの worker を起動させないため（Chromium 161 は起動した）。
 - **`Sec-Fetch-*` に頼る**: サブドメイン同士は same-site で、`__Host-` Cookie も兄弟からの要求に付く。要求元を見分ける手段はこれしかなく、無ければ Cookie を使わない側に倒す。
 
@@ -1125,7 +1133,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 
 ### テスト
 
-`isolation.test.ts`（純粋関数）、`isolation.routes.test.ts`（上流だけを差し替え、ルートからセッション・jar・ヘッダーまで通す。無効時に従来と同じ応答になることも見る）、`rewrite.cookie.dom.test.ts`（シム）、`ssrfTarget.test.ts`（`stopAtCrossOrigin`）。Same-Origin Policy と `__Host-` はブラウザが担うため、ここでは確かめられない。変えたら実ブラウザで確かめる。
+`isolation.test.ts`（純粋関数）、`isolation.routes.test.ts`（上流だけを差し替え、ルートからセッション・jar・ヘッダーまで通す。無効時に従来と同じ応答になることも見る）、`rewrite.cookie.dom.test.ts`（シム）、`ssrfTarget.test.ts`（`stopAtRedirect`）。Same-Origin Policy と `__Host-` はブラウザが担うため、ここでは確かめられない。変えたら実ブラウザで確かめる。
 
 ---
 
@@ -1185,11 +1193,11 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 ### データ構造・キー
 
 ```ts
-// Map<`${ip}\n${host}${pathname}`, タイムスタンプ配列（直近 windowMs 分）>
+// Map<`${ip}\n${origin}${pathname}`, タイムスタンプ配列（直近 windowMs 分）>
 const store = new Map<string, number[]>();
 ```
 
-- キーは `IP + ホスト + パス`。**クエリは含めない**（`sei` 等が毎回変わってもループを同一視するため）。
+- キーは `IP + origin + パス`。**クエリは含めない**（`sei` 等が毎回変わってもループを同一視するため）。`http` から `https` への転送をブラウザに渡すと、1 回の遷移が 2 回届くので、スキームで分ける。
 - 既定: ウィンドウ 10 秒 / 閾値 6 回。
 
 ### `NavigationLoopGuard`
