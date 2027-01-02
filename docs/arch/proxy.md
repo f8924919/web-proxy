@@ -1228,6 +1228,7 @@ const store = new Map<string, number[]>();
 
 - `logLevelFromEnv(env = process.env)`: `PROXY_LOG_LEVEL` を読み、`silent` / `error` / `warn` / `info` / `debug` のいずれかを返す純粋関数（`*FromEnv` パターン）。未知値・未設定は既定 **`error`**。
 - `maskSensitive(text)`: 任意文字列から **URL（`scheme://…`）・IPv4 / IPv6・素のホスト名（ドメイン）** を正規表現で検出し、`[redacted-url]` / `[redacted-ip]` / `[redacted-host]` へ置換する純粋関数。閲覧先ホスト自体が機微なため**全面 redact**（origin やパスを残さない）。安全側に倒すため過剰一致（例: メッセージ中の `foo.bar` 風トークン）は許容する。
+  伏せる前に 4,000 文字へ切り詰める（`clip`）。正規表現の時間が長さの 2 乗で延び、メッセージには中継先が決めた長いホスト名が入り得るため。切れ目に掛かった語は、一部だけ残ると伏せられないので、丸ごと捨てる。
 - `formatError(err, includeStack = false)`: `Error` を `name: maskSensitive(message)` へ整形する。`name`（エラークラス名）は機微でないため残し、`message` と `cause`（ネイティブ fetch 失敗は `cause` にホストを含む）は redact する。`includeStack` 時のみスタックを redact 付きで添える。**`cause` は上限付き（5 段）で連鎖を辿る**（#236）。上流 fetch の失敗は `FetchTimeoutError` → `TypeError: fetch failed` → ランタイム側の実エラー、と多段になるため、1 段だけの展開では根本原因が出力されない（実際に #236 の切り分けを困難にした）。上限は `findSsrfCause`（`src/lib/proxy/fetch.ts`）と揃え、循環参照でも停止する。
 - `logError(label, err)`: `logLevelFromEnv()` が `error` 以上のときだけ `console.error(label, formatError(err, level === "debug"))` を出力する。`silent` では何も出さない。スタックは `debug` のみ。
 
