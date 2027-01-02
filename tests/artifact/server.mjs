@@ -84,11 +84,15 @@ export function stopServers() {
 }
 
 // Host を指定するため、fetch ではなく http を使う。
-export function get(port, path, host, headers = {}) {
+export const get = (port, path, host, headers) =>
+  request(port, path, host, headers);
+
+export function request(port, path, host, headers = {}, method = "GET") {
   return new Promise((resolve, reject) => {
     http
-      .get(
+      .request(
         {
+          method,
           host: "127.0.0.1",
           port,
           path,
@@ -108,6 +112,7 @@ export function get(port, path, host, headers = {}) {
           );
         }
       )
-      .on("error", reject);
+      .on("error", reject)
+      .end();
   });
 }

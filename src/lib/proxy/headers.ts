@@ -5,6 +5,7 @@ import {
   type ClientIpConfig,
 } from "@/lib/proxy/clientIp";
 import { targetFromProxyPath, buildProxyPath } from "@/lib/proxy/proxyPath";
+import { RAW_URL_HEADER } from "@/lib/proxy/rawUrl";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -245,6 +246,7 @@ const RELAY_BLOCKED_REQUEST_HEADERS = new Set([
   "via",
   "cdn-loop",
   AUTH_HEADER_NAME,
+  RAW_URL_HEADER,
   "x-real-ip",
   "x-client-ip",
   "x-cluster-client-ip",

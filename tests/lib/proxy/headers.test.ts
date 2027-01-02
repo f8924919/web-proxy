@@ -325,6 +325,7 @@ describe("relayRequestHeaders", () => {
     ["X-Forwarded-Email", "user@example.com"],
     ["X-Forwarded-Access-Token", "secret"],
     ["Via", "1.1 proxy.example"],
+    ["X-Pxy-Raw-Url", "/browse/https/a.example/?q=1"],
   ])("%s を転送しない（#388）", (name, value) => {
     const headers = new Headers({ [name]: value, "x-keep": "1" });
     expect(relayRequestHeaders(headers, ORIGIN_A, "")).toEqual({
