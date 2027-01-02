@@ -1596,6 +1596,157 @@ describe("fetchInputUrl（#124）", () => {
   });
 });
 
+// 仕様: docs/spec/features/proxy.md §長すぎる URL の置き換え
+describe("長すぎる URL の置き換え", () => {
+  const LIMIT = 16_384;
+  const INVALID = "about:invalid";
+  const long = `https://long.example/${"a".repeat(LIMIT)}`;
+  const html = (body: string, base = BASE) =>
+    rewriteHtml(`<html><body>${body}</body></html>`, base);
+
+  test.each([
+    ["リンク", (u: string) => `<a href="${u}">x</a>`],
+    ["フォーム", (u: string) => `<form action="${u}"></form>`],
+    ["iframe", (u: string) => `<iframe src="${u}"></iframe>`],
+    ["画像", (u: string) => `<img src="${u}">`],
+    ["srcset", (u: string) => `<img srcset="${u} 2x">`],
+    ["動画", (u: string) => `<video src="${u}"></video>`],
+    ["音声", (u: string) => `<audio src="${u}"></audio>`],
+    ["source", (u: string) => `<source src="${u}">`],
+    ["poster", (u: string) => `<video poster="${u}"></video>`],
+    ["script", (u: string) => `<script src="${u}"></script>`],
+    ["スタイルシート", (u: string) => `<link rel="stylesheet" href="${u}">`],
+    ["アイコン", (u: string) => `<link rel="icon" href="${u}">`],
+    ["style", (u: string) => `<style>p{background:url(${u})}</style>`],
+    ["@import", (u: string) => `<style>@import "${u}";</style>`],
+    ["style 属性", (u: string) => `<p style="background:url(${u})">x</p>`],
+    [
+      "meta refresh",
+      (u: string) => `<meta http-equiv="refresh" content="0;url=${u}">`,
+    ],
+    ["object", (u: string) => `<object data="${u}"></object>`],
+    [
+      "画像の object",
+      (u: string) => `<object type="image/png" data="${u}"></object>`,
+    ],
+    ["embed", (u: string) => `<embed src="${u}">`],
+    ["画像ボタン", (u: string) => `<input type="image" src="${u}">`],
+    ["SVG の画像", (u: string) => `<svg><image href="${u}"/></svg>`],
+    ["背景", (u: string) => `<table background="${u}"></table>`],
+  ])("%sは、その URL だけを置き換える", (_label, tag) => {
+    for (const url of [long, long.slice("https:".length)]) {
+      const out = html(`${tag(url)}<a href="/next">次</a>`);
+      expect(out).toContain(INVALID);
+      expect(out).not.toContain("long.example");
+      expect(out).toContain('href="/browse/https/example.com/next"');
+    }
+  });
+
+  const href = (url: string, base = BASE) =>
+    parse(html(`<a id="t" href="${url}">x</a>`, base))
+      .querySelector("#t")
+      ?.getAttribute("href");
+
+  test("上限ちょうどの長さまでは、書き換える", () => {
+    const url = (n: number) => `https://a.example/`.padEnd(n, "a");
+    expect(href(url(LIMIT))).toBe(
+      url(LIMIT).replace("https://", "/browse/https/")
+    );
+    expect(href(url(LIMIT + 1))).toBe(INVALID);
+  });
+
+  test("解決した後の長さにも、同じ上限を掛ける", () => {
+    // 「あ」は、% で符号化すると 9 文字になる。
+    expect(href(`/${"あ".repeat(1_800)}`)).toContain("/browse/https/");
+    expect(href(`/${"あ".repeat(1_900)}`)).toBe(INVALID);
+    const base = `https://a.example/${"p".repeat(16_000)}/`;
+    expect(href("a".repeat(300), base)).toContain("/browse/https/");
+    expect(href("a".repeat(400), base)).toBe(INVALID);
+  });
+
+  test("# の後ろの長さは、数えない", () => {
+    const hash = `#${"a/../?".repeat(10_000)}`;
+    expect(href(`/x${hash}`)).toBe(`/browse/https/example.com/x${hash}`);
+    expect(href(`/${"a".repeat(LIMIT)}${hash}`)).toBe(INVALID);
+    expect(rewriteCss(`url("/x.svg${hash}")`, BASE)).toBe(
+      `url("/api/proxy/https/example.com/x.svg${hash}")`
+    );
+  });
+
+  test.each([
+    ["data:", `data:text/plain,`],
+    ["空白と大文字の DATA:", ` DATA:text/plain,`],
+    ["JavaScript:", `JavaScript:void `],
+    ["mailto:", `mailto:`],
+    ["タブを挟む data:", `da\tta:text/plain,`],
+  ])("%s は、長くてもそのまま残す", (_label, head) => {
+    const url = `${head}${"a/../".repeat(10_000)}`;
+    expect(href(url)).toBe(url);
+    expect(rewriteCss(`@import "${url}"`, BASE)).toBe(`@import "${url}"`);
+  });
+
+  test.each([
+    "data:/",
+    "x:/",
+    "x://",
+    "http:",
+    "HTTPS:",
+    "ws:",
+    "wss:",
+    "ftp:",
+    "file:",
+    "ht\ttp:",
+  ])("%j で始まる長い URL は、置き換える", (head) => {
+    expect(href(`${head}${"a/../".repeat(10_000)}`)).toBe(INVALID);
+  });
+
+  test("長い data: の画像は、src でも srcset でも残す", () => {
+    const data = `data:image/png;base64,${"A".repeat(100_000)}`;
+    const out = html(`<img src="${data}" srcset="${data} 1x, /b.png 2x">`);
+    expect(out).toContain(`src="${data}"`);
+    expect(out).toContain(
+      `srcset="${data} 1x, /api/proxy/https/example.com/b.png 2x"`
+    );
+  });
+
+  test("srcset は、長すぎる候補だけを置き換える", () => {
+    expect(rewriteSrcset(`/a.png 1x, ${long} 2x, /b.png 3x`, BASE)).toBe(
+      "/api/proxy/https/example.com/a.png 1x, about:invalid 2x, /api/proxy/https/example.com/b.png 3x"
+    );
+  });
+
+  test.each([
+    ["書かれた URL が長い", "a".repeat(LIMIT)],
+    ["解決すると長い", "あ".repeat(2_000)],
+  ])("<base href> が長すぎれば、無いものとして扱う: %s", (_label, path) => {
+    const out = html(
+      `<base href="https://long.example/${path}/"><a href="x">x</a>`
+    );
+    expect(out).not.toContain("long.example");
+    expect(out).toContain('href="/browse/https/example.com/x"');
+  });
+
+  test.each([
+    ["url()", `url(${long})`, `url("${INVALID}")`],
+    ["引用符付きの url()", `url("${long}")`, `url("${INVALID}")`],
+    [
+      "エスケープを含む url()",
+      `url(\\68 ttps:${long.slice(6)})`,
+      `url("${INVALID}")`,
+    ],
+    ["@import", `@import '${long}'`, `@import "${INVALID}"`],
+  ])("CSS の%sも、その URL だけを置き換える", (_label, css, expected) => {
+    expect(rewriteCss(`${css} url(/a.png)`, BASE)).toBe(
+      `${expected} url("/api/proxy/https/example.com/a.png")`
+    );
+  });
+
+  test("CSS の長い data: は、そのまま残す", () => {
+    const css = `url(data:font/woff2;base64,${"A".repeat(100_000)})`;
+    expect(rewriteCss(css, BASE)).toBe(css);
+  });
+});
+
 // 仕様: docs/spec/features/proxy.md §HTML の処理時間とメモリの上限
 describe("rewriteHtml の、崩れた HTML の扱い", () => {
   test("閉じない <body> を残し、アドレスバーとスクリプトを入れる", () => {
