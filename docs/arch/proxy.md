@@ -31,6 +31,7 @@ src/
 │       ├── injectedHelpers.ts # 注入スクリプトに埋め込む純粋関数（1 つの関数にまとめて埋め込む。#387）
 │       ├── proxyPath.ts      # アセット中継 URL スキーム（パス反映）の組み立て・復元（純粋関数。#100）
 │       ├── browsePath.ts     # ブラウズ URL スキーム（パス反映）の組み立て・復元（純粋関数。#115）
+│       ├── rawUrl.ts         # 要求のクエリを、届いた形のまま取り出す（src/instrumentation.ts が起動時に登録）
 │       ├── relayAsset.ts     # アセット中継の共通処理（両 route が共有。中継・CORS・OPTIONS）
 │       ├── browseRelay.ts    # ブラウズ中継の共通処理（両 route が共有。ティア選択・ループ検出・HTML 書き換え）
 │       ├── headers.ts        # レスポンスヘッダー処理・認証ヘッダー転送
@@ -64,6 +65,18 @@ public/
 
 > 末尾スラッシュ（ターゲット root `path="/"`）の URL `…/browse/https/host/` を Next 既定の trailing-slash 正規化が 308 で剥がすと、その Location が BASE_PATH を失いリバースプロキシ配下で 404 になる（#74 と同類）。`next.config.mjs` の `skipTrailingSlashRedirect: true` で無効化し、catch-all ルートが末尾スラッシュ有無を直接処理する。
 
+### クエリをそのまま渡す（`rawUrl.ts`・`src/instrumentation.ts`）
+
+Next.js は、クエリをオブジェクトに分解し、組み立て直した URL を `req.nextUrl` に入れる。UTF-8 でない値は置換文字になり、数字の名前は先頭へ移る。元の URL はルートから見えない。
+
+`src/instrumentation.ts` が、起動時に Node の `http.server.request.start`（`node:diagnostics_channel`）を購読し、要求を受けた時点の URL を内部ヘッダー `x-pxy-raw-url` に写す（`keepRawUrl`）。両ルートと、解錠後の戻り先は、`requestSearch(req)` でここからクエリを読む。クライアントが同じ名前で送った値は上書きされ、中継先へは渡さない（`headers.ts`）。ヘッダーが無ければ `req.nextUrl.search` に戻る。
+
+- **`proxy.ts`（ミドルウェア）を使わない理由**: 元の URL は得られるが、Next.js が要求の本文を複製し、上限（既定 10MB）を超えた分を切り捨てる。大きなファイルの送信が壊れる。
+- **起動の直後**: 登録は、起動の表示（`Ready`）と並行して行われる。その前に届いた要求（実測で、表示から約 55ms まで）は、`req.nextUrl.search` を使う。クライアントが同じ名前のヘッダーを付けていれば、上書きされずにその値のクエリを使うが、変わるのは本人の要求のクエリだけで、宛先の検査には影響しない。
+- **パスは対象外**: UTF-8 でない `%XX` を含むパスは、ルートへ届く前に Next.js が `500` にする。
+
+検査は `tests/artifact/query.test.mjs`。ルートを直接呼ぶ Jest では、この変化は起きない。
+
 ### 後方互換ルート `route.ts`（?url=）
 
 - **GET**: `searchParams.get('url')` を取得。null は案内ページ(200)、パース失敗・非 http(s) は 400。url があれば `buildBrowsePath(url, BASE_PATH)` で組み立てたパス反映 URL へ **307 リダイレクト**する（上流取得・レート制限・ループ検出はリダイレクト先で行い二重計上しない）。外部リンク・ブックマーク・アドレスバー入力経由でも最終的に `location` をクリーンにする。
@@ -72,7 +85,7 @@ public/
 ### 処理フロー（GET・パス反映ルート / 旧ルートのリダイレクト先）
 
 ```
-1. （[...slug]）targetFromBrowsePath(nextUrl.pathname, nextUrl.search) でターゲット復元 → 復元不能なら 400
+1. （[...slug]）targetFromBrowsePath(nextUrl.pathname, requestSearch(req)) でターゲット復元 → 復元不能なら 400
 2. （旧ルート GET）url が null → 案内ページ(200)。あればパス反映 URL へ 307 リダイレクト
 3. browseGuards(req, parsed): pageRateLimiter.check(getClientIp(headers)) → 超過なら 429
 3b. isAllowedTarget(parsed, allowedPortsFromEnv()) → スキーム非 http(s)・許可外ポートなら 403
@@ -136,7 +149,7 @@ GET との差分のみ記載（共通部はレスポンス処理ヘルパーに�
 
 **役割**: 静的アセット（CSS・画像・JS）の透過中継に加え、SW が振り向けた非 GET リクエストの中継と CORS プリフライト応答を担う。両 route とも `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `OPTIONS` をエクスポートし、共通処理 `src/lib/proxy/relayAsset.ts` の `relayAsset(req, targetHref)` / `proxyOptions(req)` へ委譲する。
 
-- **`[...slug]/route.ts`（パス反映形式・正本。#100）**: `relayAsset.ts` の純粋関数 `targetFromProxyPath(pathname, search)` で `/api/proxy/<scheme>/<host>/<path>` からターゲット絶対 URL を復元する（パス由来の percent-encoding を保つため `req.nextUrl.pathname`（生）から復元し、`req.nextUrl.search` をターゲットのクエリとして付す）。復元不能なら 400。スキーム詳細は [機能仕様 §プロキシ URL スキーム](../spec/features/proxy.md#プロキシ-url-スキームパス反映)。
+- **`[...slug]/route.ts`（パス反映形式・正本。#100）**: `relayAsset.ts` の純粋関数 `targetFromProxyPath(pathname, search)` で `/api/proxy/<scheme>/<host>/<path>` からターゲット絶対 URL を復元する（パス由来の percent-encoding を保つため `req.nextUrl.pathname`（生）から復元し、`requestSearch(req)` をターゲットのクエリとして付す）。復元不能なら 400。スキーム詳細は [機能仕様 §プロキシ URL スキーム](../spec/features/proxy.md#プロキシ-url-スキームパス反映)。
 - **`route.ts`（旧 `?url=` 形式・後方互換）**: `searchParams.get('url')` でターゲットを得る。デプロイ跨ぎで残る既存ページ／旧 SW のリクエスト救済用。
 
 ### 処理フロー（`relayAsset(req, targetHref)`。GET〜DELETE 共通）
@@ -1152,7 +1165,7 @@ private perIp = new Map<string, number>(); // IP 単位の同時処理数
 
 ### 配線
 
-- **`browseGuards`（`browseRelay.ts`）**: 先頭でレート制限より前に認証を検査し（`authorizeRelay`）、誤りの回数の超過なら `429`、未認証なら `unlockHtml` を `401`（`htmlUiHeaders` で `X-Frame-Options: DENY`）で返す。`redirect` は `req.nextUrl.pathname + search`（アプリ相対）。
+- **`browseGuards`（`browseRelay.ts`）**: 先頭でレート制限より前に認証を検査し（`authorizeRelay`）、誤りの回数の超過なら `429`、未認証なら `unlockHtml` を `401`（`htmlUiHeaders` で `X-Frame-Options: DENY`）で返す。`redirect` は `req.nextUrl.pathname + requestSearch(req)`（アプリ相対）。
 - **`relayAsset`（`relayAsset.ts`）**: 入口で未認証なら `401`（プレーン）、誤りの回数の超過なら `429`。レート制限・同時接続スロットを消費する前に弾く。
 - **`/unlock`（`src/app/unlock/route.ts`）**: `POST` は `readForm` で `token` / `redirect` を読み（上限超過は `413`）、`verifyTokens` で検証。一致なら `Set-Cookie: buildAuthCookie(...)` 付きで `safeRedirectPath(redirect)`（`BASE_PATH` なしのアプリ相対 Location。リバースプロキシが prefix を再付加するため。#74）へ `303`。不一致は `unlockHtml(..., { error })` を `401`、回数の超過は `429`。`GET` は手動解錠用にフォーム（`200`）を返す。認証無効時はホームへ `303`。
 - **SW / 横取りシム carve-out**: `isProxyOwnPath`（`injectedHelpers.ts`）と `public/sw.js` の対の関数に `/unlock` を自前ルートとして追加し、フォーム POST が `/api/proxy` へ書き換えられないようにする。

@@ -12,14 +12,15 @@ import {
   htmlResponse,
 } from "@/lib/proxy/browseRelay";
 import { getClientIp } from "@/lib/proxy/clientIp";
+import { requestSearch } from "@/lib/proxy/rawUrl";
 
 // ページ遷移のパス反映ルート（/browse/<scheme>/<host>/<path>・正本。#115）。
 // percent-encoding を保つため、デコード済みの catch-all params ではなく生の
-// nextUrl.pathname からターゲットを復元し、nextUrl.search をターゲットのクエリとして付す。
+// nextUrl.pathname からターゲットを復元し、届いた形のままのクエリ（requestSearch）を付す。
 // 仕様: docs/spec/features/proxy.md §ページ遷移のパス反映（#115）
 
 export function GET(req: NextRequest) {
-  const target = targetFromBrowsePath(req.nextUrl.pathname, req.nextUrl.search);
+  const target = targetFromBrowsePath(req.nextUrl.pathname, requestSearch(req));
   if (!target) return htmlResponse("URL が正しくありません。", 400);
 
   let parsed: URL;
@@ -53,7 +54,7 @@ export function GET(req: NextRequest) {
 // フォーム POST 送信の中継（パス反映形式）。method / body / Content-Type を転送する。
 // 仕様: docs/spec/features/proxy.md §POST 中継
 export async function POST(req: NextRequest) {
-  const target = targetFromBrowsePath(req.nextUrl.pathname, req.nextUrl.search);
+  const target = targetFromBrowsePath(req.nextUrl.pathname, requestSearch(req));
   if (!target) return htmlResponse("URL が指定されていません。", 400);
 
   let parsed: URL;

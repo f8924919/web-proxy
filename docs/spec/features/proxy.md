@@ -68,6 +68,9 @@ ${BASE_PATH}/api/proxy/<scheme>/<host>/<targetPath><?targetQuery><#hash>
 
 - `<scheme>` は `http` / `https`。`<host>` はポート込み（例 `host:8080`）だが、中継先のポートは[§中継対象スキーム・ポートの制限](#中継対象スキームポートの制限133)に従い既定で 80 / 443 のみ許可する（許可外は `403`）。`<targetPath>` はターゲットのパスを percent-encoding 済みのまま反映する。ターゲットのクエリ（例 `/_next/image?url=…`）は中継 URL のクエリへそのまま載せる。
 - **特殊パスの percent-encoding 保持**: パス／クエリ中の `%2F`（エンコード済みスラッシュ）や非 ASCII（日本語等の `%E3%81%…`）は、デコード／再エンコードを挟まず**そのままの percent-encoding で**ターゲットへ転送する。`%2F` を生の `/` に潰すとパス構造が変わり別リソースを指してしまうため。実装は `buildProxyPath` が WHATWG `URL` の `pathname`（`%2F` を正規化しない）を用い、復元側 `targetFromProxyPath` はデコード済み catch-all params ではなく**生の `req.nextUrl.pathname` を文字列処理**で扱うことでこれを保証する（[arch/proxy.md](../../arch/proxy.md) の Route Handler 節・回帰テスト `tests/lib/proxy/proxyPath.test.ts`）。
+- **クエリは、届いた形のまま渡す**: `/browse` と `/api/proxy` のどちらも、デコード、並べ替え、`=` の補いをしない。UTF-8 でない値（Shift_JIS・EUC-JP の `%93%FA` など）、`=` のない名前（`?flag`）、数字の名前と並び順、`%20` と `+` の違いを保つ。[アクセストークンの入力](#認証--接続元許可制任意148)を挟んだときも保つ。
+- **既知の制約（文字コード）**: 中継したページは UTF-8 で返すため（[§中継本文の文字コード処理](#中継本文の文字コード処理158)）、UTF-8 でないページの GET フォームの値と、リンクに符号化されずに書かれた非 ASCII のクエリは、UTF-8 で符号化される。元の文字コードだけを受け付けるサイトの検索は、文字化けする。
+- **既知の制約（パス）**: パスに UTF-8 でない `%XX` か不正な `%` を含む URL は `500` になる。パスの中の連続した `/` は、1 つにまとめた URL へ `308` で転送される。どちらも Next.js がルートより前に行う。
 
 **なぜパス反映か（#100）**: 旧 `/api/proxy?url=<encoded>` クエリ方式では、配信される JS モジュールの `import.meta.url` のディレクトリが常に `…/api/`（クエリより前）に固定され、**チャンク分割 SPA（Nuxt/Vite/webpack 等）がランタイムで発行する相対 import（`import('./chunk.js')`）が `…/api/chunk.js` に解決**されてしまう。これを SW がターゲット origin 直下（`<host>/api/chunk.js`）へ誤振り向けし 404・MIME エラーになる（動的 import 失敗）。パス反映方式ではモジュールの URL ディレクトリがターゲットのディレクトリを反映するため、相対 import はブラウザ上でネイティブに正しく解決され、SW を介さずに（`/api/proxy/…` は自前ルート＝素通し）正しい中継 URL に着地する。
 

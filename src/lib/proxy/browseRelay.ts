@@ -50,6 +50,7 @@ import { navigationLoopGuard, loopGuidanceHtml } from "@/lib/proxy/loopGuard";
 import { getClientIp, UNKNOWN_CLIENT_IP } from "@/lib/proxy/clientIp";
 import { safeRedirectPath, unlockHtml } from "@/lib/proxy/auth";
 import { authorizeRelay } from "@/lib/proxy/authGuard";
+import { requestSearch } from "@/lib/proxy/rawUrl";
 import { logError } from "@/lib/logger";
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
@@ -235,7 +236,7 @@ export function browseGuards(req: NextRequest, parsed: URL): Response | null {
   }
   if (auth === "denied") {
     const redirectTo = safeRedirectPath(
-      req.nextUrl.pathname + req.nextUrl.search,
+      req.nextUrl.pathname + requestSearch(req),
       BASE_PATH
     );
     // 分離モードでは、解錠画面を中継先と同じ origin で出さない。
