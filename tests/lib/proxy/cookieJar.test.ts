@@ -4,6 +4,7 @@
 import {
   CookieJar,
   SESSION_COOKIE_NAME,
+  SECURE_SESSION_COOKIE_NAME,
   newSessionId,
   buildSessionCookie,
   resolveSession,
@@ -29,6 +30,12 @@ describe("buildSessionCookie", () => {
     );
   });
 
+  test("HTTPS 用は __Host-Http- の条件を満たす（BASE_PATH があっても Path=/）", () => {
+    expect(buildSessionCookie("sid123", "/proxy/3000", true)).toBe(
+      "__Host-Http-pxy_sid=sid123; Secure; HttpOnly; SameSite=Lax; Path=/"
+    );
+  });
+
   test("BASE_PATH があれば Path に反映する", () => {
     expect(buildSessionCookie("sid123", "/proxy/3000")).toBe(
       `${SESSION_COOKIE_NAME}=sid123; HttpOnly; SameSite=Lax; Path=/proxy/3000`
@@ -37,20 +44,73 @@ describe("buildSessionCookie", () => {
 });
 
 describe("resolveSession", () => {
-  test("受信 Cookie に __pxy_sid があれば既存セッションとして返す", () => {
-    expect(
-      resolveSession(`theme=dark; ${SESSION_COOKIE_NAME}=existing`)
-    ).toEqual({ id: "existing", isNew: false });
+  const PLAIN = SESSION_COOKIE_NAME;
+  const SECURE = SECURE_SESSION_COOKIE_NAME;
+  const resolve = (cookie: string | null, https = true) =>
+    resolveSession(
+      new Headers({
+        ...(cookie === null ? {} : { cookie }),
+        ...(https ? { "sec-fetch-site": "none" } : {}),
+      })
+    );
+  const issued = (secure: boolean) => ({
+    id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    isNew: true,
+    secure,
   });
 
-  test("__pxy_sid が無ければ新規セッションを発行する", () => {
-    const ref = resolveSession("theme=dark");
-    expect(ref.isNew).toBe(true);
-    expect(ref.id).toMatch(/[0-9a-f-]{36}/i);
+  test("HTTPS では __Host-Http- の付いた名前だけを使う", () => {
+    expect(resolve(`theme=dark; ${SECURE}=own`)).toEqual({
+      id: "own",
+      isNew: false,
+      secure: true,
+    });
+    // JS から書ける名前は、正規の Cookie の有無によらず無視する。
+    expect(resolve(`${PLAIN}=planted; ${SECURE}=own`).id).toBe("own");
+    expect(resolve(`${PLAIN}=planted`)).toEqual(issued(true));
+    expect(resolve(`__Host-pxy_sid=planted`)).toEqual(issued(true));
+    expect(resolve(`${SECURE.toUpperCase()}=planted`)).toEqual(issued(true));
   });
 
-  test("Cookie ヘッダーが null なら新規セッションを発行する", () => {
-    expect(resolveSession(null).isNew).toBe(true);
+  test("HTTP では __pxy_sid を使う", () => {
+    expect(resolve(`theme=dark; ${PLAIN}=own`, false)).toEqual({
+      id: "own",
+      isNew: false,
+      secure: false,
+    });
+    expect(resolve("theme=dark", false)).toEqual(issued(false));
+    expect(resolve(null, false)).toEqual(issued(false));
+  });
+
+  test("JS が fetch で付けられる X-Forwarded-Proto では、HTTP 用の名前に落とさない", () => {
+    const headers = new Headers({
+      cookie: `${PLAIN}=planted`,
+      "sec-fetch-site": "same-origin",
+      "x-forwarded-proto": "http",
+    });
+    expect(resolveSession(headers)).toEqual(issued(true));
+  });
+
+  test("Sec-Fetch-Site が無くても、HTTPS 用の Cookie が届けばそちらを使う", () => {
+    expect(resolve(`${PLAIN}=planted; ${SECURE}=own`, false)).toEqual({
+      id: "own",
+      isNew: false,
+      secure: true,
+    });
+  });
+
+  test.each([
+    ["HTTP", PLAIN, false],
+    ["HTTPS", SECURE, true],
+  ])("%s で同じ名前が複数届いたら、どれも使わない", (_label, name, https) => {
+    expect(resolve(`${name}=planted; ${name}=own`, https)).toEqual(
+      issued(https)
+    );
+  });
+
+  test("空の値は、届いていないものとして扱う", () => {
+    expect(resolve(`${PLAIN}=`, false)).toEqual(issued(false));
+    expect(resolve(`${PLAIN}=; ${PLAIN}=own`, false).id).toBe("own");
   });
 });
 

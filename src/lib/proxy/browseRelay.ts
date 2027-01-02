@@ -97,7 +97,7 @@ async function fetchViaBrowser(
   return result;
 }
 
-// 新規セッションのときだけ __pxy_sid を Set-Cookie する（#151 Phase 1）。
+// 新規セッションのときだけ、セッション ID を Set-Cookie する（#151 Phase 1）。
 function issueSessionCookie(
   session: SessionRef | undefined,
   outHeaders: Headers
@@ -105,7 +105,7 @@ function issueSessionCookie(
   if (session?.isNew) {
     outHeaders.append(
       "Set-Cookie",
-      buildSessionCookie(session.id, BASE_PATH, session.isolated)
+      buildSessionCookie(session.id, BASE_PATH, session.secure)
     );
   }
 }
@@ -160,7 +160,7 @@ export function browseSession(
     ? cookieAccess(req.method, req.headers)
     : { send: true, store: true };
   if (!access.store) return { session: undefined, jarCookie: "" };
-  const session = resolveSession(req.headers.get("cookie"), isolated);
+  const session = resolveSession(req.headers);
   return {
     session,
     jarCookie: access.send
@@ -403,7 +403,7 @@ export async function relayBrowse(
     const contentType = res.headers.get("content-type") ?? "";
     // 中継 Cookie はブラウザへ返さず、リダイレクト追従後の最終 URL の origin（書き換え基準
     // baseUrl と揃える。#42）をキーに jar へ格納する（#151 Phase 1）。新規セッションなら
-    // __pxy_sid を発行する。
+    // セッション ID の Cookie を発行する。
     storeRelayCookies(session, finalUrl, res.headers);
     if (redirect) {
       await res.body?.cancel().catch(() => {});

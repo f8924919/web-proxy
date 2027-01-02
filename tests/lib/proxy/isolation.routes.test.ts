@@ -239,9 +239,9 @@ describe("ほかのサイトから B のセッションを使えない", () => {
   const PAGE = "/browse/https/b.example/account";
   const ASSET = "/api/proxy/https/b.example/account";
 
-  test("セッション Cookie は __Host- で、B 自身の要求には jar の Cookie が付く", async () => {
+  test("セッション Cookie は __Host-Http- で、B 自身の要求には jar の Cookie が付く", async () => {
     const cookie = await loginToB();
-    expect(cookie).toMatch(/^__Host-pxy_sid=/);
+    expect(cookie).toMatch(/^__Host-Http-pxy_sid=/);
     for (const [handler, path] of [
       [browseGet, PAGE],
       [assetGet, ASSET],
@@ -260,7 +260,10 @@ describe("ほかのサイトから B のセッションを使えない", () => {
       upstream("x", { url: `${B}/account` })
     );
     await assetGet(
-      request(hostOf(A), ASSET, { ...OWN, cookie: "__Host-pxy_sid=a-session" })
+      request(hostOf(A), ASSET, {
+        ...OWN,
+        cookie: "__Host-Http-pxy_sid=a-session",
+      })
     );
     expect(sentCookie()).toBeUndefined();
   });

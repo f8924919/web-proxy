@@ -115,16 +115,13 @@ export async function relayAsset(
   }
 
   try {
-    // Cookie はブラウザ受信分を使わず、__pxy_sid セッション × ターゲット origin で jar から
+    // Cookie はブラウザ受信分を使わず、セッション × ターゲット origin で jar から
     // 復元した分だけを上流へ転送する（#151 Phase 1。サイト間アイソレーション）。
     // 分離モードでは、ほかのサブドメインからの要求に jar を使わない（#156）。
     const access = isolation
       ? cookieAccess(req.method, req.headers)
       : { send: true, store: true };
-    const session = resolveSession(
-      req.headers.get("cookie"),
-      isolation !== null
-    );
+    const session = resolveSession(req.headers);
     const jarCookie = access.send
       ? cookieJar.cookieHeader(session.id, parsed.origin)
       : "";
@@ -178,7 +175,7 @@ export async function relayAsset(
     const contentType = res.headers.get("content-type") ?? "";
     // 中継 Cookie はブラウザへ返さず、リダイレクト追従後の最終 URL の origin（書き換え基準
     // baseUrl と揃える。#42）をキーに jar へ格納する（#151 Phase 1）。新規セッションなら
-    // __pxy_sid を発行する。
+    // セッション ID の Cookie を発行する。
     if (access.store) {
       cookieJar.store(session.id, finalUrl, setCookiesFromHeaders(res.headers));
     }
@@ -186,7 +183,7 @@ export async function relayAsset(
     if (session.isNew && access.store) {
       outHeaders.append(
         "Set-Cookie",
-        buildSessionCookie(session.id, BASE_PATH, isolation !== null)
+        buildSessionCookie(session.id, BASE_PATH, session.secure)
       );
     }
     if (isolation) isolateAssetHeaders(outHeaders, req.headers, access);
